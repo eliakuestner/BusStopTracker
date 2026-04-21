@@ -25,7 +25,7 @@ const fetchInternalSummary = async (refresh = false) => {
 
   const payload = await response.json()
   return {
-    source: payload.source || 'overpass-api',
+    source: payload.source || 'local-dataset',
     error: payload.error || '',
     summary: normalizeSummary(payload),
   }

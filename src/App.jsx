@@ -2,7 +2,11 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { BusFront, Activity, Info } from 'lucide-react';
-import { fetchBusStopDots, fetchDachBusStops, testDataApiConnection } from './api/busStopsApi';
+import {
+  fetchBusStopDots,
+  fetchDachBusStops,
+  testDataApiConnection,
+} from './api/busStopsApi';
 
 const CONFIG = {
   DEFAULT_BOUNDS: [[45.7, 5.8], [55.1, 15.3]],
@@ -146,56 +150,74 @@ const getHeatGroupKey = (lat, lng, zoom) => {
   return `${groupX}:${groupY}`;
 };
 
-const buildHeatPopupHtml = ({ cell, group, peakCount, zoom }) => {
+const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops }) => {
   const ratio = peakCount > 0 ? clamp(Math.log(group.averageCount + 1) / Math.log(peakCount + 1), 0, 1) : 0;
-  const intensityLabel = getHeatIntensityLabel(ratio);
-  const centerLat = cell.lat.toFixed(4);
-  const centerLng = cell.lng.toFixed(4);
+  const squareColor = getSquareColor(ratio);
+  const squareKm2 = (group.cellCount * ((SQUARE_SIZE_METERS * SQUARE_SIZE_METERS) / 1_000_000)).toFixed(1);
+  const visibleBusCount = showBusStops ? Number(group.busCount || 0) : 0;
+  const visibleTrainCount = showTrainStops ? Number(group.trainCount || 0) : 0;
+  const visibleStopCount = visibleBusCount + visibleTrainCount;
+  const showBothCounts = showBusStops && showTrainStops;
+  const singleVisibleLabel = showBusStops ? 'Bus stops' : 'Train stops';
+  const singleVisibleCount = showBusStops ? visibleBusCount : visibleTrainCount;
 
   return `
-    <div style="min-width:240px;max-width:320px">
+    <div style="min-width:250px;max-width:340px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px">
-        <div>
-          <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Heat square</div>
-          <div style="font-size:18px;font-weight:800;color:#0f172a;line-height:1.1">${NUMBER_FORMAT.format(cell.count)} stops</div>
-        </div>
-        <div style="padding:8px 10px;border-radius:9999px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11px;font-weight:700;color:#0f172a">${intensityLabel}</div>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px">
-        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Grouped cells</div>
-          <div style="font-size:16px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(group.cellCount)}</div>
-        </div>
-        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Zoom level</div>
-          <div style="font-size:16px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(zoom)}</div>
+        <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Heatmap square</div>
+        <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#0f172a;font-weight:700">
+          <span style="display:inline-block;width:10px;height:10px;border-radius:9999px;background:${squareColor};border:1px solid rgba(15,23,42,0.25)"></span>
+          <span>${getHeatIntensityLabel(ratio)}</span>
         </div>
       </div>
+      ${showBothCounts ? `
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:8px">
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Bus stops</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(visibleBusCount)}</div>
+          </div>
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Train stops</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(visibleTrainCount)}</div>
+          </div>
+        </div>
+      ` : `
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white;margin-bottom:8px">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">${singleVisibleLabel}</div>
+          <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(singleVisibleCount)}</div>
+        </div>
+      `}
       <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
-        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
-          <span>Average per grouped square</span>
-          <strong>${group.averageCount.toFixed(1)}</strong>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+          <span>Square size</span>
+          <strong>${squareKm2} km²</strong>
         </div>
-        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
-          <span>Share of peak</span>
-          <strong>${Math.round(ratio * 100)}%</strong>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+          <span>Visible stops</span>
+          <strong>${NUMBER_FORMAT.format(visibleStopCount)}</strong>
         </div>
         <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
-          <span>Center</span>
-          <strong>${centerLat}, ${centerLng}</strong>
+          <span>Average density / base square</span>
+          <strong>${group.averageCount.toFixed(1)}</strong>
         </div>
-      </div>
-      <div style="margin-top:10px;font-size:11px;line-height:1.55;color:#64748b">
-        Heatmap cells are rendered in 3 km squares and grouped at low zoom to keep the map readable.
       </div>
     </div>
   `;
 };
 
-const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, isGrouped, fade }) => {
-  const lat = Number(dot.lat).toFixed(4);
-  const lng = Number(dot.lng).toFixed(4);
-  const title = isGrouped ? `${NUMBER_FORMAT.format(groupCount)} grouped stops` : escapeHtml(dot.name || 'Stop');
+const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, isGrouped }) => {
+  const railTripsPerDay = Number(dot.railTripsPerDay || 0).toFixed(1);
+  const stationStopCount = Number(dot.stationStopCount || groupCount || 1);
+  const avgServiceLabel = dot.isTrainStation
+    ? `${railTripsPerDay} trains / day`
+    : `${busesPerDay} buses / day`;
+  const routeItems = dot.isTrainStation
+    ? (Array.isArray(dot.railRoutes) ? dot.railRoutes : [])
+    : (Array.isArray(dot.busRoutes) ? dot.busRoutes : []);
+  const routeMarkup = routeItems.length
+    ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${routeItems.slice(0, 20).map((route) => `<span style="display:inline-flex;align-items:center;padding:4px 8px;border-radius:9999px;background:#f1f5f9;border:1px solid #cbd5e1;font-size:11px;font-weight:600;color:#0f172a">${escapeHtml(route)}</span>`).join('')}</div>`
+    : '<div style="margin-top:8px;font-size:12px;color:#64748b">No route list available for this stop.</div>';
+  const title = escapeHtml(dot.name || (isGrouped ? `${NUMBER_FORMAT.format(groupCount)} grouped stops` : 'Stop'));
   return `
     <div style="min-width:260px;max-width:340px">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px">
@@ -203,32 +225,24 @@ const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, i
           <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">${selectedTypeLabel}</div>
           <div style="font-size:18px;font-weight:800;color:#0f172a;line-height:1.15">${title}</div>
         </div>
-        <div style="padding:8px 10px;border-radius:9999px;background:${isGrouped ? '#eff6ff' : '#f8fafc'};border:1px solid #e2e8f0;font-size:11px;font-weight:800;color:#0f172a">
-          ${Math.round(fade * 100)}% visible
-        </div>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px">
-        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Buses per day</div>
-          <div style="font-size:16px;font-weight:800;color:#0f172a">${busesPerDay}</div>
-        </div>
-        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Coordinates</div>
-          <div style="font-size:13px;font-weight:700;color:#0f172a">${lat}, ${lng}</div>
-        </div>
       </div>
       <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
         <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
-          <span>Type</span>
-          <strong>${selectedTypeLabel}</strong>
+          <span>Average service</span>
+          <strong>${avgServiceLabel}</strong>
         </div>
         <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
-          <span>Mode</span>
-          <strong>${isGrouped ? 'Grouped marker' : 'Detailed stop marker'}</strong>
+          <span>Station type</span>
+          <strong>${selectedTypeLabel}</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:12px;color:#334155">
+          <span>Platforms / sub-stops</span>
+          <strong>${NUMBER_FORMAT.format(Math.max(1, stationStopCount))}</strong>
         </div>
       </div>
-      <div style="margin-top:10px;font-size:11px;line-height:1.55;color:#64748b">
-        ${isGrouped ? 'This marker represents several nearby stops. Zoom in for the individual points.' : 'The marker is styled with a ring that encodes bus frequency.'}
+      <div style="margin-top:10px">
+        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b;font-weight:700">Routes through this station</div>
+        ${routeMarkup}
       </div>
     </div>
   `;
@@ -249,6 +263,8 @@ const App = () => {
   const [keyTestMessage, setKeyTestMessage] = useState('');
   const [isTestingKey, setIsTestingKey] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(true);
+  const [showBusStops, setShowBusStops] = useState(true);
+  const [showTrainStops, setShowTrainStops] = useState(true);
   const [stopDotsMeta, setStopDotsMeta] = useState({ totalInView: 0, sampledCount: 0 });
   const [allStopDots, setAllStopDots] = useState([]);
   const [maxBusesPerDay, setMaxBusesPerDay] = useState(1);
@@ -266,14 +282,25 @@ const App = () => {
   const stopDotsByBucketRef = useRef(new Map());
   const stopDotsRequestId = useRef(0);
   const allStopDotsLoadedRef = useRef(false);
-  const showHeatmapRef = useRef(true);
   const selectedHeatGroupKeyRef = useRef('');
   const selectedStopIdRef = useRef('');
   const selectedStopMarkerRef = useRef(null);
+  const lastStopMarkerClickAtRef = useRef(0);
+  const showBusStopsRef = useRef(true);
+  const showTrainStopsRef = useRef(true);
+  const heatSummaryRef = useRef(heatSummary);
 
   useEffect(() => {
-    showHeatmapRef.current = showHeatmap;
-  }, [showHeatmap]);
+    heatSummaryRef.current = heatSummary;
+  }, [heatSummary]);
+
+  useEffect(() => {
+    showBusStopsRef.current = showBusStops;
+  }, [showBusStops]);
+
+  useEffect(() => {
+    showTrainStopsRef.current = showTrainStops;
+  }, [showTrainStops]);
 
   const getHeatmapCellAt = useCallback((lat, lng) => {
     const bucketMap = pointsByBucketRef.current;
@@ -308,11 +335,38 @@ const App = () => {
     return null;
   }, []);
 
+  const scheduleDraw = useCallback(() => {
+    if (drawRafRef.current !== null) {
+      cancelAnimationFrame(drawRafRef.current);
+    }
+
+    drawRafRef.current = requestAnimationFrame(() => {
+      drawRafRef.current = null;
+      drawSquaresRef.current();
+    });
+  }, []);
+
   const handleHeatmapSquareClick = useCallback((event) => {
     const map = mapInstance.current;
+    const currentHeatSummary = heatSummaryRef.current;
+    const currentShowBusStops = showBusStopsRef.current;
+    const currentShowTrainStops = showTrainStopsRef.current;
 
-    if (!map || !showHeatmapRef.current) {
+    if (!map) {
       return;
+    }
+
+    if (Date.now() - lastStopMarkerClickAtRef.current < 250) {
+      return;
+    }
+
+    const originalTarget = event?.originalEvent?.target;
+    if (originalTarget instanceof Element) {
+      const clickedStopMarker = originalTarget.closest('.stop-cluster-badge')
+        || originalTarget.classList.contains('leaflet-interactive');
+      if (clickedStopMarker) {
+        return;
+      }
     }
 
     const { lat, lng } = event.latlng;
@@ -332,11 +386,17 @@ const App = () => {
     selectedStopIdRef.current = '';
     scheduleDraw();
 
-    const groupCells = heatSummary.points.filter((point) => getHeatGroupKey(point.lat, point.lng, zoom) === groupKey);
+    const groupCells = currentHeatSummary.points.filter((point) => getHeatGroupKey(point.lat, point.lng, zoom) === groupKey);
     const groupCount = groupCells.length || 1;
     const averageCount = groupCells.length
       ? groupCells.reduce((sum, point) => sum + point.count, 0) / groupCells.length
       : cell.count;
+    const busCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.busCount || 0), 0)
+      : Number(cell.busCount || 0);
+    const trainCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.trainCount || 0), 0)
+      : Number(cell.trainCount || 0);
 
     L.popup({
       closeButton: true,
@@ -350,12 +410,15 @@ const App = () => {
         group: {
           averageCount,
           cellCount: groupCount,
+          busCount,
+          trainCount,
         },
-        peakCount: Math.max(heatSummary.peakCount || 1, 1),
-        zoom,
+        peakCount: Math.max(currentHeatSummary.peakCount || 1, 1),
+        showBusStops: currentShowBusStops,
+        showTrainStops: currentShowTrainStops,
       }))
       .openOn(map);
-  }, [getHeatmapCellAt, heatSummary.peakCount, heatSummary.points]);
+  }, [getHeatmapCellAt, scheduleDraw]);
 
   const resizeCanvas = useCallback(() => {
     const map = mapInstance.current;
@@ -533,17 +596,6 @@ const App = () => {
     drawSquaresRef.current = drawSquares;
   }, [drawSquares]);
 
-  const scheduleDraw = useCallback(() => {
-    if (drawRafRef.current !== null) {
-      cancelAnimationFrame(drawRafRef.current);
-    }
-
-    drawRafRef.current = requestAnimationFrame(() => {
-      drawRafRef.current = null;
-      drawSquaresRef.current();
-    });
-  }, []);
-
   useEffect(() => {
     const bucketMap = new Map();
 
@@ -676,9 +728,23 @@ const App = () => {
       }
     }
 
-    const visibleDots = candidates.filter(
-      (dot) => dot.lat >= south && dot.lat <= north && dot.lng >= west && dot.lng <= east,
-    );
+    const visibleDots = candidates.filter((dot) => {
+      if (!(dot.lat >= south && dot.lat <= north && dot.lng >= west && dot.lng <= east)) {
+        return false;
+      }
+
+      const isTrain = Boolean(dot.isTrainStation);
+
+      if (isTrain && !showTrainStops) {
+        return false;
+      }
+
+      if (!isTrain && !showBusStops) {
+        return false;
+      }
+
+      return true;
+    });
 
     let groupedDots = visibleDots;
 
@@ -700,7 +766,10 @@ const App = () => {
             sumLat: 0,
             sumLng: 0,
             sumBusesPerDay: 0,
+            sumRailTripsPerDay: 0,
             trainCount: 0,
+            busRoutes: new Set(),
+            railRoutes: new Set(),
           });
         }
 
@@ -709,9 +778,22 @@ const App = () => {
         group.sumLat += dot.lat;
         group.sumLng += dot.lng;
         group.sumBusesPerDay += Number(dot.busesPerDay || 0);
+        group.sumRailTripsPerDay += Number(dot.railTripsPerDay || 0);
         if (dot.isTrainStation) {
           group.trainCount += 1;
         }
+
+        (Array.isArray(dot.busRoutes) ? dot.busRoutes : []).forEach((route) => {
+          if (group.busRoutes.size < 60) {
+            group.busRoutes.add(String(route));
+          }
+        });
+
+        (Array.isArray(dot.railRoutes) ? dot.railRoutes : []).forEach((route) => {
+          if (group.railRoutes.size < 60) {
+            group.railRoutes.add(String(route));
+          }
+        });
       });
 
       groupedDots = Array.from(groups.values()).map((group) => ({
@@ -719,8 +801,13 @@ const App = () => {
         lat: group.sumLat / group.count,
         lng: group.sumLng / group.count,
         busesPerDay: group.count > 0 ? group.sumBusesPerDay / group.count : 0,
+        railTripsPerDay: group.count > 0 ? group.sumRailTripsPerDay / group.count : 0,
+        stationStopCount: Math.max(1, Math.round(group.count)),
+        isTrainStation: group.trainCount > group.count / 2,
         groupCount: group.count,
         trainCount: group.trainCount,
+        busRoutes: Array.from(group.busRoutes).sort((a, b) => a.localeCompare(b)).slice(0, 20),
+        railRoutes: Array.from(group.railRoutes).sort((a, b) => a.localeCompare(b)).slice(0, 20),
       }));
     }
 
@@ -742,7 +829,6 @@ const App = () => {
     sampled.forEach((dot) => {
       const groupCount = Number(dot.groupCount || 1);
       const isGrouped = groupCount > 1;
-      const name = isGrouped ? `${groupCount} grouped stops` : escapeHtml(dot.name || 'Bus Stop');
       const busesPerDay = Number(dot.busesPerDay || 0).toFixed(1);
       const typeLabel = dot.isTrainStation ? 'Train station' : 'Bus stop';
       const isSelected = selectedStopIdRef.current === dot.id;
@@ -751,10 +837,10 @@ const App = () => {
 
       if (isGrouped) {
         const badgeSize = Math.max(18, Math.min(28, (isSelected ? 20 : 16) + Math.log10(groupCount) * (isSelected ? 7 : 6)));
-        const trainCount = Number(dot.trainCount || 0);
-        const trainMajority = trainCount > groupCount / 2;
-        const groupedFillColor = trainMajority ? 'rgba(220,38,38,' : 'rgba(37,99,235,';
-        const groupedBorderColor = trainMajority ? 'rgba(185,28,28,' : 'rgba(29,78,216,';
+        const groupedScale = isSelected ? 1.08 : 1;
+        const groupedShadow = isSelected
+          ? '0 0 0 4px rgba(74,222,128,0.12), 0 10px 22px rgba(15,23,42,0.35)'
+          : '0 2px 8px rgba(15,23,42,0.3)';
         marker = L.marker([dot.lat, dot.lng], {
           pane: 'stopDotsPane',
           interactive: true,
@@ -765,15 +851,15 @@ const App = () => {
               width:${badgeSize}px;
               height:${badgeSize}px;
               border-radius:9999px;
-              background:${groupedFillColor}${(isSelected ? 0.75 : 0.35 + fade * 0.45).toFixed(3)});
-              border:2px solid ${groupedBorderColor}${(isSelected ? 0.95 : 0.35 + fade * 0.6).toFixed(3)});
-              transform:scale(${isSelected ? 1.08 : 1});
-              color:white;
+              background:rgba(15,23,42,0.96);
+              border:1.5px solid rgba(74,222,128,0.55);
+              transform:scale(${groupedScale});
+              color:#86efac;
               font-size:10px;
-              font-weight:700;
+              font-weight:800;
               line-height:${badgeSize - 2}px;
               text-align:center;
-              box-shadow:${isSelected ? '0 0 0 4px rgba(255,255,255,0.14), 0 10px 22px rgba(15,23,42,0.35)' : '0 1px 4px rgba(15,23,42,0.28)'};
+              box-shadow:${groupedShadow};
             ">${groupCount}</div>`,
             iconSize: [badgeSize, badgeSize],
             iconAnchor: [badgeSize / 2, badgeSize / 2],
@@ -794,6 +880,7 @@ const App = () => {
       }
 
       marker.on('click', (event) => {
+        lastStopMarkerClickAtRef.current = Date.now();
         selectedStopIdRef.current = dot.id;
         selectedHeatGroupKeyRef.current = '';
         selectedStopMarkerRef.current = marker;
@@ -808,7 +895,6 @@ const App = () => {
           busesPerDay,
           selectedTypeLabel: typeLabel,
           isGrouped,
-          fade,
         });
 
         L.popup({
@@ -831,7 +917,7 @@ const App = () => {
       totalInView: visibleDots.length,
       sampledCount: sampled.length,
     });
-  }, [allStopDots, maxBusesPerDay]);
+  }, [allStopDots, maxBusesPerDay, showBusStops, showTrainStops]);
 
   const handleTestDataApi = useCallback(async () => {
     setIsTestingKey(true);
@@ -911,7 +997,7 @@ const App = () => {
     }
 
     return undefined;
-  }, [resizeCanvas, scheduleDraw, handleHeatmapSquareClick, updateStopDotsPaneOpacity]);
+  }, [resizeCanvas, scheduleDraw, updateStopDotsPaneOpacity]);
 
   useEffect(() => {
     if (hasAutoLoaded.current) {
@@ -929,7 +1015,7 @@ const App = () => {
     }
 
     scheduleDraw();
-  }, [heatSummary, scheduleDraw, showHeatmap]);
+  }, [heatSummary, scheduleDraw]);
 
   useEffect(() => {
     const map = mapInstance.current;
@@ -975,7 +1061,6 @@ const App = () => {
   };
 
   const peakLabel = heatSummary.peakCount > 0 ? `${heatSummary.peakCount} stops in one density cell` : 'No data yet';
-  const heatmapVisible = showHeatmap;
 
   return (
     <div className="h-screen w-full overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(34,197,94,0.16),_transparent_30%),linear-gradient(135deg,_#06101d,_#0b1728_50%,_#09111a)] text-slate-50">
@@ -995,34 +1080,69 @@ const App = () => {
               </div>
             </div>
 
-            <div className="mt-5 rounded-3xl border border-white/10 bg-white/5 p-4">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-[10px] uppercase tracking-[0.28em] text-slate-400">Heatmap layer</p>
-                  <p className="mt-1 text-sm font-semibold text-white">{heatmapVisible ? 'Visible' : 'Hidden'}</p>
-                </div>
-                <button
-                  onClick={() => setShowHeatmap((previous) => !previous)}
-                  role="switch"
-                  aria-checked={heatmapVisible}
-                  className={`relative inline-flex h-7 w-12 items-center rounded-full border transition-colors duration-200 ${
-                    heatmapVisible ? 'border-emerald-400/40 bg-emerald-500' : 'border-white/10 bg-slate-700'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform duration-200 ${
-                      heatmapVisible ? 'translate-x-5' : 'translate-x-1'
-                    }`}
-                  />
-                </button>
-              </div>
-              <p className="mt-3 text-xs leading-5 text-slate-300">
-                The heatmap remains on by default. Stop markers fade in automatically as you zoom closer.
-              </p>
-            </div>
           </div>
 
           <div className="flex-1 space-y-4 overflow-y-auto p-6">
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Activity size={12} /> Visibility switches
+              </div>
+
+              <div className="mt-4 space-y-3 text-xs text-slate-300">
+                <button
+                  type="button"
+                  onClick={() => setShowHeatmap((previous) => !previous)}
+                  role="switch"
+                  aria-checked={showHeatmap}
+                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showHeatmap ? 'border-emerald-400/40 bg-emerald-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                >
+                  <span>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Heatmap</span>
+                    <span className="block text-sm font-semibold text-white">{showHeatmap ? 'Visible' : 'Hidden'}</span>
+                  </span>
+                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showHeatmap ? 'border-emerald-300/40 bg-emerald-500' : 'border-white/10 bg-slate-700'}`}>
+                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showHeatmap ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowBusStops((previous) => !previous)}
+                  role="switch"
+                  aria-checked={showBusStops}
+                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showBusStops ? 'border-sky-400/40 bg-sky-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                >
+                  <span>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Busstops</span>
+                    <span className="block text-sm font-semibold text-white">{showBusStops ? 'Visible' : 'Hidden'}</span>
+                  </span>
+                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showBusStops ? 'border-sky-300/40 bg-sky-500' : 'border-white/10 bg-slate-700'}`}>
+                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showBusStops ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowTrainStops((previous) => !previous)}
+                  role="switch"
+                  aria-checked={showTrainStops}
+                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showTrainStops ? 'border-rose-400/40 bg-rose-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                >
+                  <span>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Trainstops</span>
+                    <span className="block text-sm font-semibold text-white">{showTrainStops ? 'Visible' : 'Hidden'}</span>
+                  </span>
+                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showTrainStops ? 'border-rose-300/40 bg-rose-500' : 'border-white/10 bg-slate-700'}`}>
+                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showTrainStops ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </span>
+                </button>
+
+                <p className="text-[11px] text-slate-400">
+                  Visible markers in viewport: <strong className="text-white">{NUMBER_FORMAT.format(stopDotsMeta.sampledCount)}</strong>
+                </p>
+              </div>
+            </section>
+
             <section className="grid grid-cols-2 gap-3">
               <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
                 <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Loaded stops</p>
@@ -1039,35 +1159,6 @@ const App = () => {
               <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
                 <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Density cells</p>
                 <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.clusterCount)}</p>
-              </div>
-            </section>
-
-            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
-              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
-                <Info size={12} /> Heatmap legend
-              </div>
-              <div className="mt-4 space-y-4">
-                <div>
-                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wide text-slate-400">
-                    <span>Low density</span>
-                    <span>High density</span>
-                  </div>
-                  <div className="mt-2 h-3 w-full rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500 shadow-inner" />
-                  <p className="mt-3 text-xs leading-5 text-slate-300">
-                    Each heat square covers 3km × 3km. At low zoom the cells are grouped to keep the map continuous and fast.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                  <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                    <p className="font-semibold text-white">Single cell</p>
-                    <p className="mt-1 text-slate-300">A detailed 3km square at close zoom.</p>
-                  </div>
-                  <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                    <p className="font-semibold text-white">Grouped view</p>
-                    <p className="mt-1 text-slate-300">Merged cells at country view.</p>
-                  </div>
-                </div>
               </div>
             </section>
 
@@ -1105,34 +1196,14 @@ const App = () => {
 
             <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
               <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
-                <Info size={12} /> Zoom behavior
-              </div>
-              <div className="mt-4 space-y-3 text-xs text-slate-300">
-                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
-                  <span>Zoom &lt; {STOP_DOTS_FADE_START_ZOOM}</span>
-                  <span className="font-semibold text-white">Stops hidden</span>
-                </div>
-                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
-                  <span>Zoom {STOP_DOTS_FADE_START_ZOOM} - {STOP_DOTS_FADE_FULL_ZOOM}</span>
-                  <span className="font-semibold text-white">Fading in</span>
-                </div>
-                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
-                  <span>Zoom &ge; {STOP_DOTS_FADE_FULL_ZOOM}</span>
-                  <span className="font-semibold text-white">Detailed markers</span>
-                </div>
-              </div>
-            </section>
-
-            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
-              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
                 <Info size={12} /> Data note
               </div>
               <div className="mt-4 space-y-2 text-xs leading-5 text-slate-300">
                 <p>
-                  Source: {dataSource === 'overpass-api-tiled' || dataSource === 'overpass-api-tiled-partial' ? 'Overpass OSM API (cached DACH import)' : dataSource === 'fallback-dataset' ? 'Fallback dataset' : dataSource}
+                  Source: {dataSource === 'fallback-dataset' ? 'Fallback dataset' : 'Local GTFS dataset'}
                 </p>
                 <p>
-                  Data is loaded once and then rendered locally for smooth navigation and click interaction.
+                  Data is loaded locally from GTFS and rendered in the browser for smooth navigation and click interaction.
                 </p>
               </div>
             </section>
@@ -1141,6 +1212,27 @@ const App = () => {
 
         <main className="relative flex-1 overflow-hidden bg-[#dfe7ef] lg:h-full">
           <div ref={mapContainer} className="absolute inset-0 h-full w-full" />
+          <div className="pointer-events-none absolute left-4 top-4 z-[900] w-[18rem] rounded-2xl border border-slate-700/40 bg-slate-950/82 p-3 text-slate-100 shadow-2xl backdrop-blur-md">
+            <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-300">Map legend</p>
+            <div className="mt-2">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wide text-slate-300">
+                <span>Low density</span>
+                <span>High density</span>
+              </div>
+              <div className="mt-1 h-2.5 rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500" />
+              <p className="mt-1 text-[11px] text-slate-300">Base heat square: 9.0 km²</p>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
+              <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
+                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-blue-600" />
+                <span>Bus stop</span>
+              </div>
+              <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
+                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-red-600" />
+                <span>Train stop</span>
+              </div>
+            </div>
+          </div>
         </main>
       </div>
     </div>
