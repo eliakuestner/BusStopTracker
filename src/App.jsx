@@ -1,7 +1,7 @@
 ﻿import React, { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { BusFront, Activity, Info, RefreshCw, Trash2 } from 'lucide-react';
+import { BusFront, Activity, Info } from 'lucide-react';
 import { fetchBusStopDots, fetchDachBusStops, testDataApiConnection } from './api/busStopsApi';
 
 const CONFIG = {
@@ -110,6 +110,130 @@ const getSquareColor = (ratio) => {
   return `hsl(${hue} 88% 50%)`;
 };
 
+const getStopRingColor = (busesPerDay, maxBusesPerDay) => {
+  const safeMax = Math.max(Number(maxBusesPerDay || 1), 1);
+  const safeValue = Math.max(Number(busesPerDay || 0), 0);
+  const ratio = clamp(Math.log(safeValue + 1) / Math.log(safeMax + 1), 0, 1);
+  const hue = 5 + ratio * 75;
+  return `hsl(${hue} 88% 45%)`;
+};
+
+const NUMBER_FORMAT = new Intl.NumberFormat('en-US');
+
+const getHeatIntensityLabel = (ratio) => {
+  if (ratio >= 0.8) {
+    return 'Very high';
+  }
+
+  if (ratio >= 0.55) {
+    return 'High';
+  }
+
+  if (ratio >= 0.3) {
+    return 'Medium';
+  }
+
+  return 'Low';
+};
+
+const getHeatGroupKey = (lat, lng, zoom) => {
+  const groupScale = getHeatmapGroupScale(zoom);
+  const projected = projectToWebMercator(lat, lng);
+  const xIndex = Math.floor(projected.x / SQUARE_SIZE_METERS);
+  const yIndex = Math.floor(projected.y / SQUARE_SIZE_METERS);
+  const groupX = Math.floor(xIndex / groupScale);
+  const groupY = Math.floor(yIndex / groupScale);
+  return `${groupX}:${groupY}`;
+};
+
+const buildHeatPopupHtml = ({ cell, group, peakCount, zoom }) => {
+  const ratio = peakCount > 0 ? clamp(Math.log(group.averageCount + 1) / Math.log(peakCount + 1), 0, 1) : 0;
+  const intensityLabel = getHeatIntensityLabel(ratio);
+  const centerLat = cell.lat.toFixed(4);
+  const centerLng = cell.lng.toFixed(4);
+
+  return `
+    <div style="min-width:240px;max-width:320px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px">
+        <div>
+          <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Heat square</div>
+          <div style="font-size:18px;font-weight:800;color:#0f172a;line-height:1.1">${NUMBER_FORMAT.format(cell.count)} stops</div>
+        </div>
+        <div style="padding:8px 10px;border-radius:9999px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11px;font-weight:700;color:#0f172a">${intensityLabel}</div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px">
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Grouped cells</div>
+          <div style="font-size:16px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(group.cellCount)}</div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Zoom level</div>
+          <div style="font-size:16px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(zoom)}</div>
+        </div>
+      </div>
+      <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
+          <span>Average per grouped square</span>
+          <strong>${group.averageCount.toFixed(1)}</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
+          <span>Share of peak</span>
+          <strong>${Math.round(ratio * 100)}%</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
+          <span>Center</span>
+          <strong>${centerLat}, ${centerLng}</strong>
+        </div>
+      </div>
+      <div style="margin-top:10px;font-size:11px;line-height:1.55;color:#64748b">
+        Heatmap cells are rendered in 3 km squares and grouped at low zoom to keep the map readable.
+      </div>
+    </div>
+  `;
+};
+
+const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, isGrouped, fade }) => {
+  const lat = Number(dot.lat).toFixed(4);
+  const lng = Number(dot.lng).toFixed(4);
+  const title = isGrouped ? `${NUMBER_FORMAT.format(groupCount)} grouped stops` : escapeHtml(dot.name || 'Stop');
+  return `
+    <div style="min-width:260px;max-width:340px">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px">
+        <div>
+          <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">${selectedTypeLabel}</div>
+          <div style="font-size:18px;font-weight:800;color:#0f172a;line-height:1.15">${title}</div>
+        </div>
+        <div style="padding:8px 10px;border-radius:9999px;background:${isGrouped ? '#eff6ff' : '#f8fafc'};border:1px solid #e2e8f0;font-size:11px;font-weight:800;color:#0f172a">
+          ${Math.round(fade * 100)}% visible
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:10px">
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Buses per day</div>
+          <div style="font-size:16px;font-weight:800;color:#0f172a">${busesPerDay}</div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Coordinates</div>
+          <div style="font-size:13px;font-weight:700;color:#0f172a">${lat}, ${lng}</div>
+        </div>
+      </div>
+      <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
+        <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
+          <span>Type</span>
+          <strong>${selectedTypeLabel}</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
+          <span>Mode</span>
+          <strong>${isGrouped ? 'Grouped marker' : 'Detailed stop marker'}</strong>
+        </div>
+      </div>
+      <div style="margin-top:10px;font-size:11px;line-height:1.55;color:#64748b">
+        ${isGrouped ? 'This marker represents several nearby stops. Zoom in for the individual points.' : 'The marker is styled with a ring that encodes bus frequency.'}
+      </div>
+    </div>
+  `;
+};
+
 const escapeHtml = (value) => String(value || '')
   .replace(/&/g, '&amp;')
   .replace(/</g, '&lt;')
@@ -127,6 +251,7 @@ const App = () => {
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [stopDotsMeta, setStopDotsMeta] = useState({ totalInView: 0, sampledCount: 0 });
   const [allStopDots, setAllStopDots] = useState([]);
+  const [maxBusesPerDay, setMaxBusesPerDay] = useState(1);
 
   const mapContainer = useRef(null);
   const mapInstance = useRef(null);
@@ -142,6 +267,9 @@ const App = () => {
   const stopDotsRequestId = useRef(0);
   const allStopDotsLoadedRef = useRef(false);
   const showHeatmapRef = useRef(true);
+  const selectedHeatGroupKeyRef = useRef('');
+  const selectedStopIdRef = useRef('');
+  const selectedStopMarkerRef = useRef(null);
 
   useEffect(() => {
     showHeatmapRef.current = showHeatmap;
@@ -191,16 +319,43 @@ const App = () => {
     const cell = getHeatmapCellAt(lat, lng);
 
     if (!cell) {
+      selectedHeatGroupKeyRef.current = '';
+      selectedStopIdRef.current = '';
       map.closePopup();
+      scheduleDraw();
       return;
     }
 
-    const countLabel = `${cell.count} bus stop${cell.count === 1 ? '' : 's'}`;
-    L.popup({ closeButton: true, autoPan: true })
+    const zoom = map.getZoom();
+    const groupKey = getHeatGroupKey(lat, lng, zoom);
+    selectedHeatGroupKeyRef.current = groupKey;
+    selectedStopIdRef.current = '';
+    scheduleDraw();
+
+    const groupCells = heatSummary.points.filter((point) => getHeatGroupKey(point.lat, point.lng, zoom) === groupKey);
+    const groupCount = groupCells.length || 1;
+    const averageCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + point.count, 0) / groupCells.length
+      : cell.count;
+
+    L.popup({
+      closeButton: true,
+      autoPan: true,
+      className: 'atlas-popup atlas-popup-heat',
+      maxWidth: 380,
+    })
       .setLatLng(event.latlng)
-      .setContent(`<div><strong>${countLabel}</strong><br/>inside this 3km × 3km square</div>`)
+      .setContent(buildHeatPopupHtml({
+        cell,
+        group: {
+          averageCount,
+          cellCount: groupCount,
+        },
+        peakCount: Math.max(heatSummary.peakCount || 1, 1),
+        zoom,
+      }))
       .openOn(map);
-  }, [getHeatmapCellAt]);
+  }, [getHeatmapCellAt, heatSummary.peakCount, heatSummary.points]);
 
   const resizeCanvas = useCallback(() => {
     const map = mapInstance.current;
@@ -306,6 +461,7 @@ const App = () => {
 
       if (!groupedCells.has(key)) {
         groupedCells.set(key, {
+          key,
           sumCount: 0,
           cellCount: 0,
           minX0: Infinity,
@@ -341,11 +497,22 @@ const App = () => {
       const y = Math.min(northWest.y, southEast.y) - origin.y;
       const squareWidth = Math.max(1, Math.abs(southEast.x - northWest.x));
       const squareHeight = Math.max(1, Math.abs(southEast.y - northWest.y));
+      const selected = selectedHeatGroupKeyRef.current === group.key;
 
       const ratio = Math.log(averageCount + 1) / Math.log(peak + 1);
       context.fillStyle = getSquareColor(ratio);
-      context.globalAlpha = 0.4 + ratio * 0.55;
+      context.globalAlpha = selected ? 0.78 : 0.4 + ratio * 0.55;
       context.fillRect(x, y, squareWidth, squareHeight);
+
+      if (selected) {
+        context.save();
+        context.strokeStyle = 'rgba(255,255,255,0.95)';
+        context.lineWidth = 2.5;
+        context.shadowColor = 'rgba(15,23,42,0.45)';
+        context.shadowBlur = 10;
+        context.strokeRect(x + 1, y + 1, squareWidth - 2, squareHeight - 2);
+        context.restore();
+      }
     });
 
     context.globalAlpha = 1;
@@ -450,10 +617,16 @@ const App = () => {
       });
 
       setAllStopDots(result.points || []);
+      const maxBuses = (result.points || []).reduce(
+        (maxValue, stop) => Math.max(maxValue, Number(stop.busesPerDay || 0)),
+        0,
+      );
+      setMaxBusesPerDay(Math.max(1, maxBuses));
       allStopDotsLoadedRef.current = true;
     } catch (error) {
       console.warn('Failed to load all stop dots:', error);
       setAllStopDots([]);
+      setMaxBusesPerDay(1);
       allStopDotsLoadedRef.current = true;
     }
   }, []);
@@ -527,6 +700,7 @@ const App = () => {
             sumLat: 0,
             sumLng: 0,
             sumBusesPerDay: 0,
+            trainCount: 0,
           });
         }
 
@@ -535,6 +709,9 @@ const App = () => {
         group.sumLat += dot.lat;
         group.sumLng += dot.lng;
         group.sumBusesPerDay += Number(dot.busesPerDay || 0);
+        if (dot.isTrainStation) {
+          group.trainCount += 1;
+        }
       });
 
       groupedDots = Array.from(groups.values()).map((group) => ({
@@ -543,6 +720,7 @@ const App = () => {
         lng: group.sumLng / group.count,
         busesPerDay: group.count > 0 ? group.sumBusesPerDay / group.count : 0,
         groupCount: group.count,
+        trainCount: group.trainCount,
       }));
     }
 
@@ -559,57 +737,93 @@ const App = () => {
       : groupedDots;
 
     stopDotsLayerRef.current.clearLayers();
+    selectedStopMarkerRef.current = null;
 
     sampled.forEach((dot) => {
       const groupCount = Number(dot.groupCount || 1);
       const isGrouped = groupCount > 1;
       const name = isGrouped ? `${groupCount} grouped stops` : escapeHtml(dot.name || 'Bus Stop');
       const busesPerDay = Number(dot.busesPerDay || 0).toFixed(1);
+      const typeLabel = dot.isTrainStation ? 'Train station' : 'Bus stop';
+      const isSelected = selectedStopIdRef.current === dot.id;
 
       let marker;
 
       if (isGrouped) {
-        const badgeSize = Math.max(18, Math.min(26, 16 + Math.log10(groupCount) * 6));
+        const badgeSize = Math.max(18, Math.min(28, (isSelected ? 20 : 16) + Math.log10(groupCount) * (isSelected ? 7 : 6)));
+        const trainCount = Number(dot.trainCount || 0);
+        const trainMajority = trainCount > groupCount / 2;
+        const groupedFillColor = trainMajority ? 'rgba(220,38,38,' : 'rgba(37,99,235,';
+        const groupedBorderColor = trainMajority ? 'rgba(185,28,28,' : 'rgba(29,78,216,';
         marker = L.marker([dot.lat, dot.lng], {
           pane: 'stopDotsPane',
           interactive: true,
-          opacity: 0.35 + fade * 0.65,
+          opacity: isSelected ? 1 : 0.35 + fade * 0.65,
           icon: L.divIcon({
             className: 'stop-cluster-badge',
             html: `<div style="
               width:${badgeSize}px;
               height:${badgeSize}px;
               border-radius:9999px;
-              background:rgba(37,99,235,${(0.35 + fade * 0.45).toFixed(3)});
-              border:1px solid rgba(29,78,216,${(0.35 + fade * 0.6).toFixed(3)});
+              background:${groupedFillColor}${(isSelected ? 0.75 : 0.35 + fade * 0.45).toFixed(3)});
+              border:2px solid ${groupedBorderColor}${(isSelected ? 0.95 : 0.35 + fade * 0.6).toFixed(3)});
+              transform:scale(${isSelected ? 1.08 : 1});
               color:white;
               font-size:10px;
               font-weight:700;
               line-height:${badgeSize - 2}px;
               text-align:center;
-              box-shadow:0 1px 4px rgba(15,23,42,0.28);
+              box-shadow:${isSelected ? '0 0 0 4px rgba(255,255,255,0.14), 0 10px 22px rgba(15,23,42,0.35)' : '0 1px 4px rgba(15,23,42,0.28)'};
             ">${groupCount}</div>`,
             iconSize: [badgeSize, badgeSize],
             iconAnchor: [badgeSize / 2, badgeSize / 2],
           }),
         });
       } else {
+        const ringColor = getStopRingColor(dot.busesPerDay, maxBusesPerDay);
+        const fillColor = dot.isTrainStation ? '#dc2626' : '#2563eb';
         marker = L.circleMarker([dot.lat, dot.lng], {
           pane: 'stopDotsPane',
-          radius: 2,
-          color: '#1d4ed8',
-          fillColor: '#2563eb',
-          fillOpacity: 0.2 + fade * 0.35,
-          weight: 1,
-          opacity: 0.2 + fade * 0.65,
+          radius: isSelected ? 9 : 6,
+          color: ringColor,
+          fillColor,
+          fillOpacity: isSelected ? 0.92 : 0.2 + fade * 0.35,
+          weight: isSelected ? 3.6 : 2.4,
+          opacity: isSelected ? 1 : 0.2 + fade * 0.65,
         });
       }
 
-      marker.bindPopup(
-        isGrouped
-          ? `<div><strong>${name}</strong><br/>Avg buses/day: <strong>${busesPerDay}</strong></div>`
-          : `<div><strong>${name}</strong><br/>Buses per day: <strong>${busesPerDay}</strong></div>`,
-      );
+      marker.on('click', (event) => {
+        selectedStopIdRef.current = dot.id;
+        selectedHeatGroupKeyRef.current = '';
+        selectedStopMarkerRef.current = marker;
+
+        if (event?.originalEvent) {
+          L.DomEvent.stop(event.originalEvent);
+        }
+
+        const popupContent = buildStopPopupHtml({
+          dot,
+          groupCount,
+          busesPerDay,
+          selectedTypeLabel: typeLabel,
+          isGrouped,
+          fade,
+        });
+
+        L.popup({
+          closeButton: true,
+          autoPan: true,
+          className: 'atlas-popup atlas-popup-stop',
+          maxWidth: 380,
+        })
+          .setLatLng([dot.lat, dot.lng])
+          .setContent(popupContent)
+          .openOn(map);
+
+        updateStopDots();
+      });
+
       stopDotsLayerRef.current.addLayer(marker);
     });
 
@@ -617,31 +831,7 @@ const App = () => {
       totalInView: visibleDots.length,
       sampledCount: sampled.length,
     });
-  }, [allStopDots]);
-
-  const clipStopDotsToViewport = useCallback(() => {
-    const map = mapInstance.current;
-    const layerGroup = stopDotsLayerRef.current;
-
-    if (!map || !layerGroup) {
-      return;
-    }
-
-    const bounds = map.getBounds();
-
-    layerGroup.eachLayer((layer) => {
-      const latLng = layer.getLatLng?.();
-      if (!latLng || !layer.setStyle) {
-        return;
-      }
-
-      const inView = bounds.contains(latLng);
-      layer.setStyle({
-        opacity: inView ? 1 : 0,
-        fillOpacity: inView ? 0.9 : 0,
-      });
-    });
-  }, []);
+  }, [allStopDots, maxBusesPerDay]);
 
   const handleTestDataApi = useCallback(async () => {
     setIsTestingKey(true);
@@ -788,139 +978,171 @@ const App = () => {
   const heatmapVisible = showHeatmap;
 
   return (
-    <div className="flex h-screen w-full bg-slate-900 font-sans overflow-hidden">
-      <aside className="w-80 bg-white border-r border-slate-200 flex flex-col z-[1001] shadow-2xl">
-        <div className="p-8 bg-slate-900 text-white shadow-lg relative">
-          <BusFront className="absolute -right-4 -top-4 w-20 h-20 text-lime-400/10 rotate-12" />
-          <div className="flex items-center gap-3 relative z-10">
-            <div className="p-2 bg-lime-600 rounded-xl shadow-lg shadow-lime-500/30">
-              <BusFront size={20} className={connectionStatus === 'LOADING' ? 'animate-pulse' : ''} />
+    <div className="h-screen w-full overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(34,197,94,0.16),_transparent_30%),linear-gradient(135deg,_#06101d,_#0b1728_50%,_#09111a)] text-slate-50">
+      <div className="flex h-full w-full flex-col overflow-hidden lg:flex-row">
+        <aside className="flex max-h-[45vh] w-full min-h-0 flex-col overflow-y-auto border-b border-white/10 bg-slate-950/95 backdrop-blur-2xl shadow-2xl shadow-black/25 lg:max-h-none lg:w-[25rem] lg:border-b-0 lg:border-r">
+          <div className="border-b border-white/10 p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-[10px] uppercase tracking-[0.35em] text-lime-300/80">Germany-wide transit atlas</p>
+                <h1 className="mt-2 text-3xl font-black tracking-tight text-white">EuroBus Atlas</h1>
+                <p className="mt-3 max-w-sm text-sm leading-6 text-slate-300">
+                  A professional density tool for bus stops and train stations, optimized for fast zooming and detailed inspection.
+                </p>
+              </div>
+              <div className="rounded-3xl border border-lime-400/20 bg-lime-400/10 p-3 text-lime-300">
+                <BusFront size={24} className={connectionStatus === 'LOADING' ? 'animate-pulse' : ''} />
+              </div>
             </div>
-            <h1 className="text-xl font-black uppercase tracking-tighter leading-none">EuroBus Heatmap</h1>
-          </div>
-          <p className="text-[9px] font-black text-lime-400 mt-2 tracking-[0.3em] uppercase">Continuous DACH stop heat</p>
-        </div>
 
-        <div className="p-6 space-y-4 flex-1 overflow-y-auto">
-          <div className="flex flex-col gap-2">
-            <button
-              onClick={updateHeatmap}
-              className={`w-full py-4 rounded-2xl font-black text-xs uppercase shadow-xl transition-all flex items-center justify-center gap-2 ${
-                connectionStatus === 'READY' ? 'bg-emerald-600 text-white shadow-emerald-500/20' : 'bg-lime-600 text-white shadow-lime-500/20'
-              }`}
-            >
-              <RefreshCw size={14} className={connectionStatus === 'LOADING' ? 'animate-spin' : ''} />
-              {connectionStatus === 'LOADING' ? 'Loading Heatmap...' : 'Refresh Heatmap'}
-            </button>
-
-            <button
-              onClick={clearCache}
-              className="w-full py-3 rounded-2xl font-bold text-[10px] uppercase border-2 border-slate-100 text-slate-400 hover:bg-red-50 hover:text-red-500 hover:border-red-100 transition-all flex items-center justify-center gap-2"
-            >
-              <Trash2 size={12} />
-              Clear Heatmap
-            </button>
-
-            <button
-              onClick={handleTestDataApi}
-              disabled={isTestingKey}
-              className="w-full py-3 rounded-2xl font-bold text-[10px] uppercase border-2 border-lime-100 text-lime-700 hover:bg-lime-50 hover:border-lime-200 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              <Info size={12} />
-              {isTestingKey ? 'Testing Data API...' : 'Test Data API'}
-            </button>
-
-            <button
-              onClick={() => setShowHeatmap((previous) => !previous)}
-              role="switch"
-              aria-checked={heatmapVisible}
-              className="w-full py-3 px-3 rounded-2xl font-bold text-[10px] uppercase border-2 border-slate-100 text-slate-600 hover:bg-slate-50 transition-all flex items-center justify-between"
-            >
-              <span className="flex items-center gap-2">
-                <Activity size={12} />
-                Heatmap
-              </span>
-
-              <span
-                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors duration-200 ${
-                  heatmapVisible ? 'bg-emerald-600' : 'bg-slate-300'
-                }`}
-              >
-                <span
-                  className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform duration-200 ${
-                    heatmapVisible ? 'translate-x-5' : 'translate-x-1'
+            <div className="mt-5 rounded-3xl border border-white/10 bg-white/5 p-4">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-[10px] uppercase tracking-[0.28em] text-slate-400">Heatmap layer</p>
+                  <p className="mt-1 text-sm font-semibold text-white">{heatmapVisible ? 'Visible' : 'Hidden'}</p>
+                </div>
+                <button
+                  onClick={() => setShowHeatmap((previous) => !previous)}
+                  role="switch"
+                  aria-checked={heatmapVisible}
+                  className={`relative inline-flex h-7 w-12 items-center rounded-full border transition-colors duration-200 ${
+                    heatmapVisible ? 'border-emerald-400/40 bg-emerald-500' : 'border-white/10 bg-slate-700'
                   }`}
-                />
-              </span>
-            </button>
-
-            <p className="text-[10px] text-slate-500 px-1">
-              Source: {dataSource === 'overpass-api-tiled' || dataSource === 'overpass-api-tiled-partial' ? 'Overpass OSM API (tiled DACH)' : dataSource === 'fallback-dataset' ? 'Fallback dataset' : dataSource}
-            </p>
-            {keyTestMessage && <p className="text-[10px] text-slate-600 px-1">{keyTestMessage}</p>}
-            {sourceError && <p className="text-[10px] text-rose-600 px-1">Overpass info: {sourceError}</p>}
-            {stopDotsMeta.sampledCount > 0 && (
-              <p className="text-[10px] text-slate-500 px-1">
-                Stop dots: showing {stopDotsMeta.sampledCount} of {stopDotsMeta.totalInView} in view
+                >
+                  <span
+                    className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform duration-200 ${
+                      heatmapVisible ? 'translate-x-5' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+              <p className="mt-3 text-xs leading-5 text-slate-300">
+                The heatmap remains on by default. Stop markers fade in automatically as you zoom closer.
               </p>
-            )}
-            <p className="text-[10px] text-slate-500 px-1">
-              Stops fade in from zoom {STOP_DOTS_FADE_START_ZOOM} and are fully visible at zoom {STOP_DOTS_FADE_FULL_ZOOM}.
-            </p>
-          </div>
-
-          <div className="bg-slate-900 p-8 rounded-[2.5rem] text-center mt-2 border border-white/5 relative group shadow-2xl overflow-hidden">
-            <Activity size={40} className="absolute -right-2 -bottom-2 text-white/5 group-hover:rotate-12 transition-transform" />
-            <p className="text-[9px] font-black text-lime-400 uppercase tracking-widest mb-1">Loaded Stops</p>
-            <p className="text-5xl font-black text-white tabular-nums leading-none">{heatSummary.totalStops}</p>
-          </div>
-
-          <div className="bg-white rounded-[2rem] border border-slate-100 p-5 shadow-sm space-y-3">
-            <div className="flex items-center gap-2 text-[9px] font-black text-slate-400 uppercase tracking-widest pb-2 border-b border-slate-100">
-              <Info size={12} /> Heat Legend
-            </div>
-            <div className="h-3 w-full rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500" />
-            <div className="flex items-center justify-between text-[10px] font-bold text-slate-500 uppercase tracking-wide">
-              <span>Low density</span>
-              <span>High density</span>
-            </div>
-            <p className="text-[11px] text-slate-600 leading-5">
-              The app draws 3km x 3km density squares. Color and opacity follow the number of stops inside each square.
-            </p>
-            <p className="text-[10px] text-slate-500">
-              Peak density: {peakLabel}
-            </p>
-            <p className="text-[10px] text-slate-500">
-              Density cells: {heatSummary.clusterCount}
-            </p>
-          </div>
-        </div>
-      </aside>
-
-      <main className="flex-1 relative bg-slate-200">
-        <div className="absolute top-6 left-1/2 -translate-x-1/2 z-[1002] w-full max-w-md px-4">
-          <div className="bg-white/95 backdrop-blur-xl shadow-2xl rounded-2xl flex items-center p-4 border border-white/50">
-            <Info className="ml-1 text-slate-400" size={18} />
-            <div className="ml-3">
-              <p className="text-sm font-black text-slate-700">Continuous heatmap overlay active</p>
-              <p className="text-[11px] text-slate-500">3km x 3km square density grid, anchored to map movement and zoom.</p>
             </div>
           </div>
-        </div>
 
-        <div ref={mapContainer} className="h-full w-full absolute inset-0" style={{ zIndex: 1 }} />
+          <div className="flex-1 space-y-4 overflow-y-auto p-6">
+            <section className="grid grid-cols-2 gap-3">
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Loaded stops</p>
+                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.totalStops)}</p>
+              </div>
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Markers in view</p>
+                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(stopDotsMeta.sampledCount)}</p>
+              </div>
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Peak density</p>
+                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.peakCount)}</p>
+              </div>
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Density cells</p>
+                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.clusterCount)}</p>
+              </div>
+            </section>
 
-        <div className="absolute bottom-10 left-10 z-[1000] bg-white/90 backdrop-blur-xl p-5 rounded-[2.5rem] shadow-2xl border border-white/50 flex flex-col gap-3 min-w-[220px]">
-          <div className="flex items-center gap-2 text-[9px] font-black text-slate-400 uppercase tracking-widest mb-1 pb-2 border-b border-slate-100">
-            <Info size={12} /> Density Scale
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Info size={12} /> Heatmap legend
+              </div>
+              <div className="mt-4 space-y-4">
+                <div>
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                    <span>Low density</span>
+                    <span>High density</span>
+                  </div>
+                  <div className="mt-2 h-3 w-full rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500 shadow-inner" />
+                  <p className="mt-3 text-xs leading-5 text-slate-300">
+                    Each heat square covers 3km × 3km. At low zoom the cells are grouped to keep the map continuous and fast.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                    <p className="font-semibold text-white">Single cell</p>
+                    <p className="mt-1 text-slate-300">A detailed 3km square at close zoom.</p>
+                  </div>
+                  <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                    <p className="font-semibold text-white">Grouped view</p>
+                    <p className="mt-1 text-slate-300">Merged cells at country view.</p>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Activity size={12} /> Marker legend
+              </div>
+              <div className="mt-4 space-y-4 text-xs text-slate-300">
+                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-blue-600 shadow-lg shadow-blue-500/20" />
+                  <div>
+                    <p className="font-semibold text-white">Bus stop</p>
+                    <p>Blue core with a buses/day ring.</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-red-600 shadow-lg shadow-red-500/20" />
+                  <div>
+                    <p className="font-semibold text-white">Train station</p>
+                    <p>Red core with the same activity ring.</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                  <span className="inline-flex h-7 min-w-7 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 text-[11px] font-black text-emerald-300">18</span>
+                  <div>
+                    <p className="font-semibold text-white">Cluster badge</p>
+                    <p>A grouped marker when zoomed out.</p>
+                  </div>
+                </div>
+                <p className="text-[11px] leading-5 text-slate-400">
+                  The marker ring shifts from red to green according to buses per day.
+                </p>
+              </div>
+            </section>
+
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Info size={12} /> Zoom behavior
+              </div>
+              <div className="mt-4 space-y-3 text-xs text-slate-300">
+                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
+                  <span>Zoom &lt; {STOP_DOTS_FADE_START_ZOOM}</span>
+                  <span className="font-semibold text-white">Stops hidden</span>
+                </div>
+                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
+                  <span>Zoom {STOP_DOTS_FADE_START_ZOOM} - {STOP_DOTS_FADE_FULL_ZOOM}</span>
+                  <span className="font-semibold text-white">Fading in</span>
+                </div>
+                <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-slate-900/60 px-3 py-2">
+                  <span>Zoom &ge; {STOP_DOTS_FADE_FULL_ZOOM}</span>
+                  <span className="font-semibold text-white">Detailed markers</span>
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Info size={12} /> Data note
+              </div>
+              <div className="mt-4 space-y-2 text-xs leading-5 text-slate-300">
+                <p>
+                  Source: {dataSource === 'overpass-api-tiled' || dataSource === 'overpass-api-tiled-partial' ? 'Overpass OSM API (cached DACH import)' : dataSource === 'fallback-dataset' ? 'Fallback dataset' : dataSource}
+                </p>
+                <p>
+                  Data is loaded once and then rendered locally for smooth navigation and click interaction.
+                </p>
+              </div>
+            </section>
           </div>
-          <div className="h-3 w-full rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500" />
-          <div className="flex items-center justify-between text-[10px] font-bold text-slate-500 uppercase tracking-tight">
-            <span>Low density</span>
-            <span>High density</span>
-          </div>
-        </div>
-      </main>
+        </aside>
+
+        <main className="relative flex-1 overflow-hidden bg-[#dfe7ef] lg:h-full">
+          <div ref={mapContainer} className="absolute inset-0 h-full w-full" />
+        </main>
+      </div>
     </div>
   );
 };

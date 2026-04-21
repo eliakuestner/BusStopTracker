@@ -135,6 +135,7 @@ const DENSITY_CELL_SIZE_METERS = 3000
 const OVERPASS_REQUEST_TIMEOUT_MS = 60000
 const STOP_POINT_BUCKET_DEGREES = 0.1
 const MAX_STOP_POINTS_RESPONSE = 12000
+const CENTRAL_STATION_MIN_MEMBERS = 4
 const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
@@ -239,62 +240,365 @@ const parseCsvLine = (line) => {
   return fields
 }
 
-let stopBusesPerDayPromise = null
+const GTFS_DATASET_DIR = path.join(process.cwd(), 'src/BusStopDataset')
+const BUS_ROUTE_TYPES = new Set([3, 11, 700, 701, 702, 704, 715, 716])
+const RAIL_ROUTE_TYPES = new Set([0, 1, 2, 5, 6, 7, 12, 100, 101, 102, 106, 109])
 
-const loadStopBusesPerDay = async () => {
-  if (stopBusesPerDayPromise) {
-    return stopBusesPerDayPromise
+const parseGtfsNumber = (value, fallback = 0) => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+const toGtfsDateNumber = (date) => {
+  const year = date.getUTCFullYear()
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(date.getUTCDate()).padStart(2, '0')
+  return Number(`${year}${month}${day}`)
+}
+
+const isBusRouteType = (routeType) => {
+  const numericType = parseGtfsNumber(routeType, NaN)
+
+  if (Number.isNaN(numericType)) {
+    return true
   }
 
-  stopBusesPerDayPromise = (async () => {
-    const stopTimesPath = path.join(process.cwd(), 'src/BusStopDataset/stop_times.txt')
+  if (BUS_ROUTE_TYPES.has(numericType)) {
+    return true
+  }
 
-    if (!fs.existsSync(stopTimesPath)) {
-      return new Map()
+  return numericType >= 700 && numericType < 800
+}
+
+const isRailRouteType = (routeType) => {
+  const numericType = parseGtfsNumber(routeType, NaN)
+  if (Number.isNaN(numericType)) {
+    return false
+  }
+
+  if (RAIL_ROUTE_TYPES.has(numericType)) {
+    return true
+  }
+
+  return numericType >= 100 && numericType < 200
+}
+
+let gtfsStopMetricsPromise = null
+
+const loadGtfsStopMetrics = async () => {
+  if (gtfsStopMetricsPromise) {
+    return gtfsStopMetricsPromise
+  }
+
+  gtfsStopMetricsPromise = (async () => {
+    const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
+    const routesPath = path.join(GTFS_DATASET_DIR, 'routes.txt')
+    const tripsPath = path.join(GTFS_DATASET_DIR, 'trips.txt')
+    const calendarPath = path.join(GTFS_DATASET_DIR, 'calendar.txt')
+    const calendarDatesPath = path.join(GTFS_DATASET_DIR, 'calendar_dates.txt')
+    const stopTimesPath = path.join(GTFS_DATASET_DIR, 'stop_times.txt')
+
+    if (!fs.existsSync(stopTimesPath) || !fs.existsSync(tripsPath) || !fs.existsSync(routesPath)) {
+      return {
+        stopMetaById: new Map(),
+        stopMetricsById: new Map(),
+      }
     }
 
-    const stopTripCounts = new Map()
-    let stopIdIndex = -1
-    let headerParsed = false
+    const stopMetaById = new Map()
+    if (fs.existsSync(stopsPath)) {
+      let stopIdIndex = -1
+      let stopNameIndex = -1
+      let parentStationIndex = -1
+      let locationTypeIndex = -1
+      let headerParsed = false
 
-    const readInterface = readline.createInterface({
-      input: fs.createReadStream(stopTimesPath, { encoding: 'utf-8' }),
-      crlfDelay: Infinity,
-    })
+      const readStops = readline.createInterface({
+        input: fs.createReadStream(stopsPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
 
-    for await (const line of readInterface) {
-      if (!line) {
-        continue
+      for await (const line of readStops) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          stopIdIndex = headers.indexOf('stop_id')
+          stopNameIndex = headers.indexOf('stop_name')
+          parentStationIndex = headers.indexOf('parent_station')
+          locationTypeIndex = headers.indexOf('location_type')
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const stopId = stopIdIndex >= 0 ? String(fields[stopIdIndex] || '').trim() : ''
+
+        if (!stopId) {
+          continue
+        }
+
+        stopMetaById.set(stopId, {
+          id: stopId,
+          name: stopNameIndex >= 0 ? String(fields[stopNameIndex] || '').trim() : '',
+          parentStationId: parentStationIndex >= 0 ? String(fields[parentStationIndex] || '').trim() : '',
+          locationType: locationTypeIndex >= 0 ? parseGtfsNumber(fields[locationTypeIndex], 0) : 0,
+        })
       }
-
-      if (!headerParsed) {
-        const headers = parseCsvLine(line)
-        stopIdIndex = headers.indexOf('stop_id')
-        headerParsed = true
-        continue
-      }
-
-      const fields = parseCsvLine(line)
-      const stopId = stopIdIndex >= 0 ? fields[stopIdIndex] : ''
-
-      if (!stopId) {
-        continue
-      }
-
-      stopTripCounts.set(stopId, (stopTripCounts.get(stopId) || 0) + 1)
     }
 
-    const busesPerDay = new Map()
+    const routeTypeById = new Map()
+    {
+      let routeIdIndex = -1
+      let routeTypeIndex = -1
+      let headerParsed = false
 
-    stopTripCounts.forEach((tripCount, stopId) => {
-      busesPerDay.set(stopId, Number((tripCount / 7).toFixed(1)))
-    })
+      const readRoutes = readline.createInterface({
+        input: fs.createReadStream(routesPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
 
-    console.log(`[GTFS] Loaded buses/day stats for ${busesPerDay.size} stops`)
-    return busesPerDay
+      for await (const line of readRoutes) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          routeIdIndex = headers.indexOf('route_id')
+          routeTypeIndex = headers.indexOf('route_type')
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
+        if (!routeId) {
+          continue
+        }
+
+        const routeType = routeTypeIndex >= 0 ? parseGtfsNumber(fields[routeTypeIndex], 3) : 3
+        routeTypeById.set(routeId, routeType)
+      }
+    }
+
+    const serviceFactorById = new Map()
+    const weekdayKeys = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+    const today = new Date()
+    const todayNumber = toGtfsDateNumber(today)
+    const windowDays = 28
+    const windowEnd = new Date(today)
+    windowEnd.setUTCDate(windowEnd.getUTCDate() + (windowDays - 1))
+    const windowEndNumber = toGtfsDateNumber(windowEnd)
+
+    if (fs.existsSync(calendarPath)) {
+      let headerParsed = false
+      let serviceIdIndex = -1
+      let startDateIndex = -1
+      let endDateIndex = -1
+      const weekdayIndexes = {}
+
+      const readCalendar = readline.createInterface({
+        input: fs.createReadStream(calendarPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readCalendar) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          serviceIdIndex = headers.indexOf('service_id')
+          startDateIndex = headers.indexOf('start_date')
+          endDateIndex = headers.indexOf('end_date')
+          weekdayKeys.forEach((key) => {
+            weekdayIndexes[key] = headers.indexOf(key)
+          })
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const serviceId = serviceIdIndex >= 0 ? String(fields[serviceIdIndex] || '').trim() : ''
+        if (!serviceId) {
+          continue
+        }
+
+        const startDate = startDateIndex >= 0 ? parseGtfsNumber(fields[startDateIndex], 0) : 0
+        const endDate = endDateIndex >= 0 ? parseGtfsNumber(fields[endDateIndex], 99991231)
+          : 99991231
+        const isCurrentService = todayNumber >= startDate && todayNumber <= endDate
+
+        const activeWeekdays = weekdayKeys.reduce((sum, key) => {
+          const index = weekdayIndexes[key]
+          if (index < 0) {
+            return sum
+          }
+          return sum + (parseGtfsNumber(fields[index], 0) ? 1 : 0)
+        }, 0)
+
+        const baseRatio = isCurrentService ? activeWeekdays / 7 : 0
+        serviceFactorById.set(serviceId, baseRatio)
+      }
+    }
+
+    if (fs.existsSync(calendarDatesPath)) {
+      let headerParsed = false
+      let serviceIdIndex = -1
+      let dateIndex = -1
+      let exceptionTypeIndex = -1
+
+      const readCalendarDates = readline.createInterface({
+        input: fs.createReadStream(calendarDatesPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readCalendarDates) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          serviceIdIndex = headers.indexOf('service_id')
+          dateIndex = headers.indexOf('date')
+          exceptionTypeIndex = headers.indexOf('exception_type')
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const serviceId = serviceIdIndex >= 0 ? String(fields[serviceIdIndex] || '').trim() : ''
+        if (!serviceId) {
+          continue
+        }
+
+        const exceptionDate = dateIndex >= 0 ? parseGtfsNumber(fields[dateIndex], 0) : 0
+        if (exceptionDate < todayNumber || exceptionDate > windowEndNumber) {
+          continue
+        }
+
+        const exceptionType = exceptionTypeIndex >= 0 ? parseGtfsNumber(fields[exceptionTypeIndex], 0) : 0
+        const base = serviceFactorById.get(serviceId) || 0
+        const delta = exceptionType === 1 ? (1 / windowDays) : exceptionType === 2 ? (-1 / windowDays) : 0
+        serviceFactorById.set(serviceId, Math.max(0, Math.min(1, base + delta)))
+      }
+    }
+
+    const tripMetaById = new Map()
+    {
+      let headerParsed = false
+      let tripIdIndex = -1
+      let routeIdIndex = -1
+      let serviceIdIndex = -1
+
+      const readTrips = readline.createInterface({
+        input: fs.createReadStream(tripsPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readTrips) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          tripIdIndex = headers.indexOf('trip_id')
+          routeIdIndex = headers.indexOf('route_id')
+          serviceIdIndex = headers.indexOf('service_id')
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const tripId = tripIdIndex >= 0 ? String(fields[tripIdIndex] || '').trim() : ''
+        if (!tripId) {
+          continue
+        }
+
+        const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
+        const serviceId = serviceIdIndex >= 0 ? String(fields[serviceIdIndex] || '').trim() : ''
+        const routeType = routeTypeById.has(routeId) ? routeTypeById.get(routeId) : 3
+        const serviceFactor = serviceFactorById.has(serviceId) ? serviceFactorById.get(serviceId) : 1
+
+        tripMetaById.set(tripId, {
+          routeType,
+          serviceFactor,
+        })
+      }
+    }
+
+    const stopMetricsById = new Map()
+    {
+      let headerParsed = false
+      let tripIdIndex = -1
+      let stopIdIndex = -1
+
+      const readStopTimes = readline.createInterface({
+        input: fs.createReadStream(stopTimesPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readStopTimes) {
+        if (!line) {
+          continue
+        }
+
+        if (!headerParsed) {
+          const headers = parseCsvLine(line)
+          tripIdIndex = headers.indexOf('trip_id')
+          stopIdIndex = headers.indexOf('stop_id')
+          headerParsed = true
+          continue
+        }
+
+        const fields = parseCsvLine(line)
+        const tripId = tripIdIndex >= 0 ? String(fields[tripIdIndex] || '').trim() : ''
+        const stopId = stopIdIndex >= 0 ? String(fields[stopIdIndex] || '').trim() : ''
+
+        if (!tripId || !stopId) {
+          continue
+        }
+
+        const tripMeta = tripMetaById.get(tripId)
+        if (!tripMeta) {
+          continue
+        }
+
+        if (!stopMetricsById.has(stopId)) {
+          stopMetricsById.set(stopId, {
+            busTripsPerDay: 0,
+            railTripsPerDay: 0,
+          })
+        }
+
+        const metrics = stopMetricsById.get(stopId)
+        const weight = Math.max(0, tripMeta.serviceFactor)
+
+        if (isRailRouteType(tripMeta.routeType)) {
+          metrics.railTripsPerDay += weight
+        }
+
+        if (isBusRouteType(tripMeta.routeType)) {
+          metrics.busTripsPerDay += weight
+        }
+      }
+    }
+
+    console.log(`[GTFS] Loaded stop metrics for ${stopMetricsById.size} stops`)
+
+    return {
+      stopMetaById,
+      stopMetricsById,
+    }
   })()
 
-  return stopBusesPerDayPromise
+  return gtfsStopMetricsPromise
 }
 
 let stopPointIndexMeta = {
@@ -316,16 +620,80 @@ const resetStopPointIndex = () => {
 
 const ensureStopPointIndex = async () => {
   const sourceStops = getLocalStops()
-  const busesPerDayByStop = await loadStopBusesPerDay()
+  const { stopMetaById, stopMetricsById } = await loadGtfsStopMetrics()
 
-  const normalizedStops = sourceStops.map((stop, index) => {
+  const parentStationMemberCounts = new Map()
+
+  sourceStops.forEach((stop, index) => {
     const normalizedId = String(stop.id || `fallback-${index}`)
+    const meta = stopMetaById.get(normalizedId)
+    const parentStationId = String(meta?.parentStationId || '').trim()
+
+    if (parentStationId) {
+      parentStationMemberCounts.set(parentStationId, (parentStationMemberCounts.get(parentStationId) || 0) + 1)
+    }
+  })
+
+  const stationHubs = new Map()
+
+  sourceStops.forEach((stop, index) => {
+    const normalizedId = String(stop.id || `fallback-${index}`)
+    const lat = Number(stop.lat)
+    const lng = Number(stop.lng)
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return
+    }
+
+    const meta = stopMetaById.get(normalizedId)
+    const metrics = stopMetricsById.get(normalizedId) || { busTripsPerDay: 0, railTripsPerDay: 0 }
+    const parentStationId = String(meta?.parentStationId || '').trim()
+    const locationType = parseGtfsNumber(meta?.locationType, 0)
+    const parentMemberCount = parentStationId ? (parentStationMemberCounts.get(parentStationId) || 0) : 0
+    const ownParentMemberCount = parentStationMemberCounts.get(normalizedId) || 0
+
+    let hubKey = `stop:${normalizedId}`
+    if (parentStationId && parentMemberCount >= CENTRAL_STATION_MIN_MEMBERS) {
+      hubKey = `parent:${parentStationId}`
+    } else if (locationType === 1 && ownParentMemberCount >= CENTRAL_STATION_MIN_MEMBERS) {
+      hubKey = `parent:${normalizedId}`
+    }
+
+    if (!stationHubs.has(hubKey)) {
+      const hubStopMeta = hubKey.startsWith('parent:') ? stopMetaById.get(parentStationId) : meta
+      stationHubs.set(hubKey, {
+        id: hubKey,
+        name: hubStopMeta?.name || stop.name || `Stop ${normalizedId}`,
+        sumLat: 0,
+        sumLng: 0,
+        members: 0,
+        sumBusTripsPerDay: 0,
+        sumRailTripsPerDay: 0,
+      })
+    }
+
+    const hub = stationHubs.get(hubKey)
+    hub.sumLat += lat
+    hub.sumLng += lng
+    hub.members += 1
+    hub.sumBusTripsPerDay += Number(metrics.busTripsPerDay || 0)
+    hub.sumRailTripsPerDay += Number(metrics.railTripsPerDay || 0)
+  })
+
+  const normalizedStops = Array.from(stationHubs.values()).map((hub) => {
+    const busesPerDay = Number(hub.sumBusTripsPerDay.toFixed(1))
+    const railTripsPerDay = Number(hub.sumRailTripsPerDay.toFixed(1))
+    const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
+
     return {
-      id: normalizedId,
-      lat: Number(stop.lat),
-      lng: Number(stop.lng),
-      name: stop.name || `Stop ${normalizedId}`,
-      busesPerDay: busesPerDayByStop.get(normalizedId) || 0,
+      id: hub.id,
+      lat: hub.sumLat / Math.max(1, hub.members),
+      lng: hub.sumLng / Math.max(1, hub.members),
+      name: hub.name,
+      busesPerDay,
+      railTripsPerDay,
+      isTrainStation,
+      stationStopCount: hub.members,
     }
   })
 
