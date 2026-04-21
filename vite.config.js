@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { europeBusStops } from './src/data/europeBusStops'
 import fs from 'fs'
 import path from 'path'
+import readline from 'readline'
 
 // Load cached DACH data on startup
 let cachedDachStops = []
@@ -14,6 +15,33 @@ try {
   console.log(`[Cache] Loaded ${cachedDachStops.length} stops from dachBusStops.json`)
 } catch (err) {
   console.log('[Cache] No cached data available, will fetch from Overpass')
+}
+
+let germanyBoundaryGeometries = []
+const germanyBoundaryPath = path.join(process.cwd(), 'src/data/germanyBoundary.geojson')
+try {
+  const fileContent = fs.readFileSync(germanyBoundaryPath, 'utf-8')
+  const parsed = JSON.parse(fileContent)
+
+  if (parsed?.type === 'FeatureCollection' && parsed.features?.length > 0) {
+    germanyBoundaryGeometries = parsed.features
+      .map((feature) => feature?.geometry)
+      .filter((geometry) => geometry?.type === 'Polygon' || geometry?.type === 'MultiPolygon')
+  } else if (parsed?.type === 'Feature') {
+    if (parsed.geometry?.type === 'Polygon' || parsed.geometry?.type === 'MultiPolygon') {
+      germanyBoundaryGeometries = [parsed.geometry]
+    }
+  } else if (parsed?.type === 'Polygon' || parsed?.type === 'MultiPolygon') {
+    germanyBoundaryGeometries = [parsed]
+  }
+
+  if (germanyBoundaryGeometries.length > 0) {
+    console.log(`[Boundary] Loaded Germany boundary geometry (${germanyBoundaryGeometries.length} parts)`)
+  } else {
+    console.warn('[Boundary] No usable geometry in germanyBoundary.geojson; falling back to bounding box clipping')
+  }
+} catch (err) {
+  console.warn('[Boundary] Could not load germanyBoundary.geojson; falling back to bounding box clipping')
 }
 
 const DACH_BOUNDS = {
@@ -30,12 +58,83 @@ const GERMANY_GRID_BOUNDS = {
   maxLat: 55.2,
 }
 
+const pointInRing = (lng, lat, ring) => {
+  let inside = false
+
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i, i += 1) {
+    const xi = ring[i][0]
+    const yi = ring[i][1]
+    const xj = ring[j][0]
+    const yj = ring[j][1]
+
+    const intersects = ((yi > lat) !== (yj > lat))
+      && (lng < ((xj - xi) * (lat - yi)) / ((yj - yi) || 1e-12) + xi)
+
+    if (intersects) {
+      inside = !inside
+    }
+  }
+
+  return inside
+}
+
+const pointInPolygon = (lng, lat, polygonCoordinates) => {
+  if (!polygonCoordinates?.length) {
+    return false
+  }
+
+  const [outerRing, ...holes] = polygonCoordinates
+
+  if (!pointInRing(lng, lat, outerRing)) {
+    return false
+  }
+
+  for (const hole of holes) {
+    if (pointInRing(lng, lat, hole)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+const isInsideGermanyBorder = (lat, lng) => {
+  if (
+    lat < GERMANY_GRID_BOUNDS.minLat
+    || lat > GERMANY_GRID_BOUNDS.maxLat
+    || lng < GERMANY_GRID_BOUNDS.minLon
+    || lng > GERMANY_GRID_BOUNDS.maxLon
+  ) {
+    return false
+  }
+
+  if (!germanyBoundaryGeometries.length) {
+    return true
+  }
+
+  return germanyBoundaryGeometries.some((geometry) => {
+    if (geometry.type === 'Polygon') {
+      return pointInPolygon(lng, lat, geometry.coordinates)
+    }
+
+    if (geometry.type === 'MultiPolygon') {
+      return geometry.coordinates.some((polygonCoordinates) =>
+        pointInPolygon(lng, lat, polygonCoordinates)
+      )
+    }
+
+    return false
+  })
+}
+
 const CACHE_TTL_MS = 1000 * 60 * 30
 const TILE_COLUMNS = 4
 const TILE_ROWS = 4
 const MAX_CONCURRENT_TILES = 1
 const DENSITY_CELL_SIZE_METERS = 3000
 const OVERPASS_REQUEST_TIMEOUT_MS = 60000
+const STOP_POINT_BUCKET_DEGREES = 0.1
+const MAX_STOP_POINTS_RESPONSE = 12000
 const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
@@ -112,6 +211,207 @@ const getLocalStops = () => {
   return europeBusStops
 }
 
+const parseCsvLine = (line) => {
+  const fields = []
+  let current = ''
+  let inQuotes = false
+
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]
+    const next = line[index + 1]
+
+    if (char === '"') {
+      if (inQuotes && next === '"') {
+        current += '"'
+        index += 1
+      } else {
+        inQuotes = !inQuotes
+      }
+    } else if (char === ',' && !inQuotes) {
+      fields.push(current)
+      current = ''
+    } else {
+      current += char
+    }
+  }
+
+  fields.push(current)
+  return fields
+}
+
+let stopBusesPerDayPromise = null
+
+const loadStopBusesPerDay = async () => {
+  if (stopBusesPerDayPromise) {
+    return stopBusesPerDayPromise
+  }
+
+  stopBusesPerDayPromise = (async () => {
+    const stopTimesPath = path.join(process.cwd(), 'src/BusStopDataset/stop_times.txt')
+
+    if (!fs.existsSync(stopTimesPath)) {
+      return new Map()
+    }
+
+    const stopTripCounts = new Map()
+    let stopIdIndex = -1
+    let headerParsed = false
+
+    const readInterface = readline.createInterface({
+      input: fs.createReadStream(stopTimesPath, { encoding: 'utf-8' }),
+      crlfDelay: Infinity,
+    })
+
+    for await (const line of readInterface) {
+      if (!line) {
+        continue
+      }
+
+      if (!headerParsed) {
+        const headers = parseCsvLine(line)
+        stopIdIndex = headers.indexOf('stop_id')
+        headerParsed = true
+        continue
+      }
+
+      const fields = parseCsvLine(line)
+      const stopId = stopIdIndex >= 0 ? fields[stopIdIndex] : ''
+
+      if (!stopId) {
+        continue
+      }
+
+      stopTripCounts.set(stopId, (stopTripCounts.get(stopId) || 0) + 1)
+    }
+
+    const busesPerDay = new Map()
+
+    stopTripCounts.forEach((tripCount, stopId) => {
+      busesPerDay.set(stopId, Number((tripCount / 7).toFixed(1)))
+    })
+
+    console.log(`[GTFS] Loaded buses/day stats for ${busesPerDay.size} stops`)
+    return busesPerDay
+  })()
+
+  return stopBusesPerDayPromise
+}
+
+let stopPointIndexMeta = {
+  sourceSize: -1,
+}
+
+let stopPointIndex = {
+  points: [],
+  buckets: new Map(),
+}
+
+const resetStopPointIndex = () => {
+  stopPointIndexMeta = { sourceSize: -1 }
+  stopPointIndex = {
+    points: [],
+    buckets: new Map(),
+  }
+}
+
+const ensureStopPointIndex = async () => {
+  const sourceStops = getLocalStops()
+  const busesPerDayByStop = await loadStopBusesPerDay()
+
+  const normalizedStops = sourceStops.map((stop, index) => {
+    const normalizedId = String(stop.id || `fallback-${index}`)
+    return {
+      id: normalizedId,
+      lat: Number(stop.lat),
+      lng: Number(stop.lng),
+      name: stop.name || `Stop ${normalizedId}`,
+      busesPerDay: busesPerDayByStop.get(normalizedId) || 0,
+    }
+  })
+
+  const germanyStops = normalizedStops.filter((stop) => isInsideGermanyBorder(stop.lat, stop.lng))
+
+  if (stopPointIndexMeta.sourceSize === germanyStops.length) {
+    return stopPointIndex
+  }
+
+  const buckets = new Map()
+
+  germanyStops.forEach((stop) => {
+    const latBucket = Math.floor(stop.lat / STOP_POINT_BUCKET_DEGREES)
+    const lngBucket = Math.floor(stop.lng / STOP_POINT_BUCKET_DEGREES)
+    const key = `${latBucket}:${lngBucket}`
+
+    if (!buckets.has(key)) {
+      buckets.set(key, [])
+    }
+
+    buckets.get(key).push(stop)
+  })
+
+  stopPointIndexMeta = {
+    sourceSize: germanyStops.length,
+  }
+
+  stopPointIndex = {
+    points: germanyStops,
+    buckets,
+  }
+
+  return stopPointIndex
+}
+
+const samplePoints = (points, maxPoints) => {
+  if (points.length <= maxPoints) {
+    return points
+  }
+
+  const stride = Math.ceil(points.length / maxPoints)
+  const sampled = []
+
+  for (let index = 0; index < points.length; index += stride) {
+    sampled.push(points[index])
+  }
+
+  return sampled
+}
+
+const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX_STOP_POINTS_RESPONSE }) => {
+  const { buckets } = await ensureStopPointIndex()
+
+  const minLatBucket = Math.floor(south / STOP_POINT_BUCKET_DEGREES)
+  const maxLatBucket = Math.floor(north / STOP_POINT_BUCKET_DEGREES)
+  const minLngBucket = Math.floor(west / STOP_POINT_BUCKET_DEGREES)
+  const maxLngBucket = Math.floor(east / STOP_POINT_BUCKET_DEGREES)
+
+  const candidates = []
+
+  for (let latBucket = minLatBucket; latBucket <= maxLatBucket; latBucket += 1) {
+    for (let lngBucket = minLngBucket; lngBucket <= maxLngBucket; lngBucket += 1) {
+      const bucketPoints = buckets.get(`${latBucket}:${lngBucket}`)
+      if (bucketPoints?.length) {
+        candidates.push(...bucketPoints)
+      }
+    }
+  }
+
+  const inBounds = candidates.filter((point) => (
+    point.lat >= south
+    && point.lat <= north
+    && point.lng >= west
+    && point.lng <= east
+    && isInsideGermanyBorder(point.lat, point.lng)
+  ))
+
+  const sampled = maxPoints <= 0 ? inBounds : samplePoints(inBounds, maxPoints)
+
+  return {
+    points: sampled,
+    totalInView: inBounds.length,
+    sampledCount: sampled.length,
+  }
+}
+
 const EARTH_RADIUS_METERS = 6378137
 
 const projectToWebMercator = (lat, lng) => {
@@ -143,12 +443,7 @@ const summarizeStops = (stops) => {
   const densityCounts = new Map()
 
   stops.forEach((stop) => {
-    if (
-      stop.lat < GERMANY_GRID_BOUNDS.minLat ||
-      stop.lat > GERMANY_GRID_BOUNDS.maxLat ||
-      stop.lng < GERMANY_GRID_BOUNDS.minLon ||
-      stop.lng > GERMANY_GRID_BOUNDS.maxLon
-    ) {
+    if (!isInsideGermanyBorder(stop.lat, stop.lng)) {
       return
     }
 
@@ -180,6 +475,11 @@ const summarizeStops = (stops) => {
         (x0 + x1) / 2,
         (y0 + y1) / 2,
       )
+
+      if (!isInsideGermanyBorder(center.lat, center.lng)) {
+        continue
+      }
+
       const northWest = unprojectFromWebMercator(x0, y1)
       const southEast = unprojectFromWebMercator(x1, y0)
 
@@ -345,6 +645,7 @@ const getBusStopSummary = async (forceRefresh = false) => {
 
       fs.writeFileSync(cacheFilePath, JSON.stringify(mappedStops, null, 2), 'utf-8')
       cachedDachStops = mappedStops
+      resetStopPointIndex()
       console.log(`[Overpass] ✓ Updated cache with ${mappedStops.length} stops`)
 
       const summary = summarizeStops(mapFallbackStops(mappedStops))
@@ -387,6 +688,46 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
   }
 
   const url = new URL(req.url, 'http://localhost')
+
+  if (url.pathname === '/api/bus-stops/points') {
+    const south = Number(url.searchParams.get('south'))
+    const west = Number(url.searchParams.get('west'))
+    const north = Number(url.searchParams.get('north'))
+    const east = Number(url.searchParams.get('east'))
+    const maxPointsParam = url.searchParams.get('maxPoints')
+    const maxPointsRaw = maxPointsParam === null ? MAX_STOP_POINTS_RESPONSE : Number(maxPointsParam)
+    const maxPoints = Number.isFinite(maxPointsRaw)
+      ? Math.max(0, Math.floor(maxPointsRaw))
+      : MAX_STOP_POINTS_RESPONSE
+
+    if (
+      !Number.isFinite(south)
+      || !Number.isFinite(west)
+      || !Number.isFinite(north)
+      || !Number.isFinite(east)
+      || south >= north
+      || west >= east
+    ) {
+      res.statusCode = 400
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ error: 'Invalid bounds for stop points query.' }))
+      return
+    }
+
+    const payload = await getStopPointsInBounds({
+      south,
+      west,
+      north,
+      east,
+      maxPoints,
+    })
+
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(payload))
+    return
+  }
+
   const forceRefresh = url.searchParams.get('refresh') === '1'
 
   const payload = await getBusStopSummary(forceRefresh)

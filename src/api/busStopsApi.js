@@ -36,6 +36,29 @@ export const fetchDachBusStops = async ({ forceRefresh = false } = {}) => {
   return fetchInternalSummary(forceRefresh)
 }
 
+export const fetchBusStopDots = async ({ south, west, north, east, maxPoints = 12000 }) => {
+  const query = new URLSearchParams({
+    south: String(south),
+    west: String(west),
+    north: String(north),
+    east: String(east),
+    maxPoints: String(maxPoints),
+  })
+
+  const response = await fetch(`/api/bus-stops/points?${query.toString()}`)
+
+  if (!response.ok) {
+    throw new Error(`Stop points API failed with status ${response.status}`)
+  }
+
+  const payload = await response.json()
+  return {
+    points: Array.isArray(payload.points) ? payload.points : [],
+    totalInView: Number(payload.totalInView || 0),
+    sampledCount: Number(payload.sampledCount || 0),
+  }
+}
+
 export const testDataApiConnection = async () => {
   try {
     const result = await fetchInternalSummary(false)
