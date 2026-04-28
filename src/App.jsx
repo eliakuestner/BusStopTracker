@@ -5,6 +5,7 @@ import { BusFront, Activity, Info } from 'lucide-react';
 import {
   fetchBusStopDots,
   fetchDachBusStops,
+  fetchRouteGeometry,
   testDataApiConnection,
 } from './api/busStopsApi';
 
@@ -211,11 +212,34 @@ const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, i
   const avgServiceLabel = dot.isTrainStation
     ? `${railTripsPerDay} trains / day`
     : `${busesPerDay} buses / day`;
-  const routeItems = dot.isTrainStation
-    ? (Array.isArray(dot.railRoutes) ? dot.railRoutes : [])
-    : (Array.isArray(dot.busRoutes) ? dot.busRoutes : []);
-  const routeMarkup = routeItems.length
-    ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${routeItems.slice(0, 20).map((route) => `<span style="display:inline-flex;align-items:center;padding:4px 8px;border-radius:9999px;background:#f1f5f9;border:1px solid #cbd5e1;font-size:11px;font-weight:600;color:#0f172a">${escapeHtml(route)}</span>`).join('')}</div>`
+  const busRouteEntries = Array.isArray(dot.busRouteEntries) ? dot.busRouteEntries : [];
+  const railRouteEntries = Array.isArray(dot.railRouteEntries) ? dot.railRouteEntries : [];
+  let routeEntries = dot.isTrainStation ? railRouteEntries : busRouteEntries;
+
+  // Grouped markers can contain mixed stop types; merge both route lists for better discoverability.
+  if (isGrouped) {
+    const routeById = new Map();
+    [...busRouteEntries, ...railRouteEntries].forEach((routeEntry) => {
+      const routeId = String(routeEntry?.id || '').trim();
+      if (routeId && !routeById.has(routeId)) {
+        routeById.set(routeId, routeEntry);
+      }
+    });
+    routeEntries = Array.from(routeById.values());
+  }
+
+  // Fallback for mismatched type classification: show the other list if selected one is empty.
+  if (!routeEntries.length) {
+    routeEntries = dot.isTrainStation ? busRouteEntries : railRouteEntries;
+  }
+
+  const routeMarkup = routeEntries.length
+    ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${routeEntries.slice(0, 20).map((routeEntry) => {
+      const routeId = escapeHtml(routeEntry.id || '');
+      const routeName = escapeHtml(routeEntry.name || routeEntry.id || 'Route');
+      const routeColor = escapeHtml(routeEntry.color || '#16a34a');
+      return `<button type="button" class="route-popup-link" data-route-id="${routeId}" data-route-name="${routeName}" data-route-color="${routeColor}" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:9999px;background:#f1f5f9;border:1px solid #cbd5e1;font-size:11px;font-weight:700;color:#0f172a;cursor:pointer"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:${routeColor};border:1px solid rgba(15,23,42,0.2)"></span>${routeName}</button>`;
+    }).join('')}</div>`
     : '<div style="margin-top:8px;font-size:12px;color:#64748b">No route list available for this stop.</div>';
   const title = escapeHtml(dot.name || (isGrouped ? `${NUMBER_FORMAT.format(groupCount)} grouped stops` : 'Stop'));
   return `
@@ -263,11 +287,14 @@ const App = () => {
   const [keyTestMessage, setKeyTestMessage] = useState('');
   const [isTestingKey, setIsTestingKey] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(true);
+  const [heatmapOpacity, setHeatmapOpacity] = useState(0.65);
   const [showBusStops, setShowBusStops] = useState(true);
   const [showTrainStops, setShowTrainStops] = useState(true);
   const [stopDotsMeta, setStopDotsMeta] = useState({ totalInView: 0, sampledCount: 0 });
   const [allStopDots, setAllStopDots] = useState([]);
   const [maxBusesPerDay, setMaxBusesPerDay] = useState(1);
+  const [loadingState, setLoadingState] = useState({ active: false, progress: 0, message: '' });
+  const [routeLoadingState, setRouteLoadingState] = useState({ active: false, message: '' });
 
   const mapContainer = useRef(null);
   const mapInstance = useRef(null);
@@ -286,9 +313,163 @@ const App = () => {
   const selectedStopIdRef = useRef('');
   const selectedStopMarkerRef = useRef(null);
   const lastStopMarkerClickAtRef = useRef(0);
+  const loadingTaskCountRef = useRef(0);
+  const loadingHideTimerRef = useRef(null);
+  const activeRouteRequestIdRef = useRef(0);
+  const prefetchedRouteIdsRef = useRef(new Set());
   const showBusStopsRef = useRef(true);
   const showTrainStopsRef = useRef(true);
   const heatSummaryRef = useRef(heatSummary);
+  const activeRouteLineRef = useRef(null);
+
+  const beginLoadingTask = useCallback((message, progress) => {
+    loadingTaskCountRef.current += 1;
+
+    if (loadingHideTimerRef.current) {
+      clearTimeout(loadingHideTimerRef.current);
+      loadingHideTimerRef.current = null;
+    }
+
+    setLoadingState((previous) => ({
+      active: true,
+      progress: Math.max(previous.progress, progress),
+      message,
+    }));
+  }, []);
+
+  const finishLoadingTask = useCallback((progress) => {
+    loadingTaskCountRef.current = Math.max(0, loadingTaskCountRef.current - 1);
+
+    setLoadingState((previous) => {
+      const nextProgress = Math.max(previous.progress, progress);
+
+      if (loadingTaskCountRef.current > 0) {
+        return {
+          active: true,
+          progress: nextProgress,
+          message: previous.message,
+        };
+      }
+
+      return {
+        active: true,
+        progress: 100,
+        message: 'Daten geladen',
+      };
+    });
+
+    if (loadingTaskCountRef.current === 0) {
+      loadingHideTimerRef.current = setTimeout(() => {
+        setLoadingState({ active: false, progress: 0, message: '' });
+      }, 450);
+    }
+  }, []);
+
+  const drawRouteOnMap = useCallback(async ({ routeId, routeName, fallbackColor, preferredStopIds = [] }) => {
+    const map = mapInstance.current;
+
+    if (!map || !routeId) {
+      return;
+    }
+
+    const requestId = activeRouteRequestIdRef.current + 1;
+    activeRouteRequestIdRef.current = requestId;
+    console.log(`[Map] Drawing route ${routeName} (ID: ${routeId})`);
+    
+    setRouteLoadingState({
+      active: true,
+      message: routeName ? `Route ${routeName} wird geladen...` : 'Route wird geladen...',
+    });
+
+    try {
+      const startTime = performance.now();
+      console.log(`[Map] Fetching geometry for route ${routeId}...`);
+      const routeGeometry = await fetchRouteGeometry(routeId, {
+        stopIds: preferredStopIds,
+      });
+      const fetchTime = performance.now() - startTime;
+      console.log(`[Map] Geometry fetched in ${fetchTime.toFixed(0)}ms, source: ${routeGeometry.source}, points: ${routeGeometry.points?.length || 0}`);
+
+      if (activeRouteRequestIdRef.current !== requestId) {
+        console.log('[Map] Route request cancelled (newer request exists)');
+        return;
+      }
+
+      const points = (Array.isArray(routeGeometry.points) ? routeGeometry.points : [])
+        .filter((point) => Number.isFinite(Number(point?.lat)) && Number.isFinite(Number(point?.lng)))
+        .map((point) => [Number(point.lat), Number(point.lng)]);
+
+      console.log(`[Map] Filtered to ${points.length} valid points for rendering`);
+
+      if (points.length < 2) {
+        console.warn('[Map] Not enough points to draw route');
+        return;
+      }
+
+      if (activeRouteLineRef.current) {
+        activeRouteLineRef.current.remove();
+        activeRouteLineRef.current = null;
+      }
+
+      const color = routeGeometry.color || fallbackColor || '#16a34a';
+      const routeLine = L.polyline(points, {
+        color,
+        weight: 5,
+        opacity: 0.9,
+        lineJoin: 'round',
+      }).addTo(map);
+
+      activeRouteLineRef.current = routeLine;
+      map.fitBounds(routeLine.getBounds(), { padding: [28, 28], maxZoom: 14 });
+      console.log('[Map] Route rendered successfully');
+    } catch (error) {
+      console.error('[Map] Failed to draw route geometry:', error);
+    } finally {
+      if (activeRouteRequestIdRef.current === requestId) {
+        setRouteLoadingState({ active: false, message: '' });
+      }
+    }
+  }, []);
+
+  const prefetchRouteGeometriesForStop = useCallback((dot) => {
+    if (!dot) {
+      return;
+    }
+
+    const preferredStopIds = Array.isArray(dot.memberStopIds) ? dot.memberStopIds.slice(0, 30) : [];
+    const mergedEntries = [
+      ...(Array.isArray(dot.busRouteEntries) ? dot.busRouteEntries : []),
+      ...(Array.isArray(dot.railRouteEntries) ? dot.railRouteEntries : []),
+    ];
+
+    const routeIds = [];
+    const seen = new Set();
+
+    mergedEntries.forEach((entry) => {
+      const routeId = String(entry?.id || '').trim();
+      if (!routeId || seen.has(routeId)) {
+        return;
+      }
+
+      seen.add(routeId);
+      routeIds.push(routeId);
+    });
+
+    routeIds
+      .slice(0, 8)
+      .forEach((routeId) => {
+        if (prefetchedRouteIdsRef.current.has(routeId)) {
+          return;
+        }
+
+        prefetchedRouteIdsRef.current.add(routeId);
+        fetchRouteGeometry(routeId, { stopIds: preferredStopIds })
+          .catch(() => {
+            // Allow retry on a later click if this prefetch failed.
+            prefetchedRouteIdsRef.current.delete(routeId);
+          });
+      });
+  }, []);
 
   useEffect(() => {
     heatSummaryRef.current = heatSummary;
@@ -564,7 +745,8 @@ const App = () => {
 
       const ratio = Math.log(averageCount + 1) / Math.log(peak + 1);
       context.fillStyle = getSquareColor(ratio);
-      context.globalAlpha = selected ? 0.78 : 0.4 + ratio * 0.55;
+      const baseAlpha = selected ? 0.78 : 0.4 + ratio * 0.55;
+      context.globalAlpha = clamp(baseAlpha * heatmapOpacity, 0, 1);
       context.fillRect(x, y, squareWidth, squareHeight);
 
       if (selected) {
@@ -579,7 +761,7 @@ const App = () => {
     });
 
     context.globalAlpha = 1;
-  }, [heatSummary, resizeCanvas, showHeatmap]);
+  }, [heatSummary, heatmapOpacity, resizeCanvas, showHeatmap]);
 
   const updateStopDotsPaneOpacity = useCallback(() => {
     const map = mapInstance.current;
@@ -594,7 +776,8 @@ const App = () => {
 
   useEffect(() => {
     drawSquaresRef.current = drawSquares;
-  }, [drawSquares]);
+    scheduleDraw();
+  }, [drawSquares, scheduleDraw]);
 
   useEffect(() => {
     const bucketMap = new Map();
@@ -636,11 +819,13 @@ const App = () => {
     const requestId = activeRequestId.current + 1;
     activeRequestId.current = requestId;
 
+    beginLoadingTask('Heatmap wird geladen...', 18);
     setConnectionStatus('LOADING');
 
     try {
       const result = await fetchDachBusStops();
       if (activeRequestId.current !== requestId) {
+        finishLoadingTask(60);
         return;
       }
 
@@ -648,18 +833,26 @@ const App = () => {
       setDataSource(result.source);
       setSourceError(result.error || '');
       setConnectionStatus('READY');
+      finishLoadingTask(65);
     } catch (error) {
       if (activeRequestId.current !== requestId) {
+        finishLoadingTask(60);
         return;
       }
 
       setSourceError(error instanceof Error ? error.message : 'Loading failed.');
       setConnectionStatus('ERROR');
+      finishLoadingTask(100);
     }
-  }, []);
+  }, [beginLoadingTask, finishLoadingTask]);
 
   const loadAllStopDots = useCallback(async () => {
+    beginLoadingTask('Stop-Dots werden geladen...', 35);
+    console.log('[App] Starting to load all stop dots...');
+
     try {
+      const startTime = performance.now();
+      console.log('[App] Fetching stop dots from API...');
       const result = await fetchBusStopDots({
         south: -90,
         west: -180,
@@ -667,6 +860,8 @@ const App = () => {
         east: 180,
         maxPoints: 0,
       });
+      const fetchTime = performance.now() - startTime;
+      console.log(`[App] Stop dots fetched in ${fetchTime.toFixed(0)}ms: ${result.points?.length || 0} points`);
 
       setAllStopDots(result.points || []);
       const maxBuses = (result.points || []).reduce(
@@ -675,13 +870,21 @@ const App = () => {
       );
       setMaxBusesPerDay(Math.max(1, maxBuses));
       allStopDotsLoadedRef.current = true;
+      console.log('[App] Stop dots loaded successfully');
+      finishLoadingTask(100);
     } catch (error) {
-      console.warn('Failed to load all stop dots:', error);
+      console.error('[App] Failed to load all stop dots:', error);
+      console.error('[App] Error details:', {
+        message: error?.message,
+        stack: error?.stack,
+        type: error?.name,
+      });
       setAllStopDots([]);
       setMaxBusesPerDay(1);
       allStopDotsLoadedRef.current = true;
+      finishLoadingTask(100);
     }
-  }, []);
+  }, [beginLoadingTask, finishLoadingTask]);
 
   const updateStopDots = useCallback(() => {
     const map = mapInstance.current;
@@ -768,8 +971,9 @@ const App = () => {
             sumBusesPerDay: 0,
             sumRailTripsPerDay: 0,
             trainCount: 0,
-            busRoutes: new Set(),
-            railRoutes: new Set(),
+            busRouteEntriesById: new Map(),
+            railRouteEntriesById: new Map(),
+            memberStopIds: new Set(),
           });
         }
 
@@ -783,15 +987,32 @@ const App = () => {
           group.trainCount += 1;
         }
 
-        (Array.isArray(dot.busRoutes) ? dot.busRoutes : []).forEach((route) => {
-          if (group.busRoutes.size < 60) {
-            group.busRoutes.add(String(route));
+        (Array.isArray(dot.memberStopIds) ? dot.memberStopIds : []).forEach((memberStopId) => {
+          const normalizedStopId = String(memberStopId || '').trim();
+          if (normalizedStopId && group.memberStopIds.size < 100) {
+            group.memberStopIds.add(normalizedStopId);
           }
         });
 
-        (Array.isArray(dot.railRoutes) ? dot.railRoutes : []).forEach((route) => {
-          if (group.railRoutes.size < 60) {
-            group.railRoutes.add(String(route));
+        (Array.isArray(dot.busRouteEntries) ? dot.busRouteEntries : []).forEach((routeEntry) => {
+          const routeId = String(routeEntry?.id || '').trim();
+          if (routeId && !group.busRouteEntriesById.has(routeId) && group.busRouteEntriesById.size < 60) {
+            group.busRouteEntriesById.set(routeId, {
+              id: routeId,
+              name: String(routeEntry?.name || routeId),
+              color: String(routeEntry?.color || '#2563eb'),
+            });
+          }
+        });
+
+        (Array.isArray(dot.railRouteEntries) ? dot.railRouteEntries : []).forEach((routeEntry) => {
+          const routeId = String(routeEntry?.id || '').trim();
+          if (routeId && !group.railRouteEntriesById.has(routeId) && group.railRouteEntriesById.size < 60) {
+            group.railRouteEntriesById.set(routeId, {
+              id: routeId,
+              name: String(routeEntry?.name || routeId),
+              color: String(routeEntry?.color || '#dc2626'),
+            });
           }
         });
       });
@@ -806,8 +1027,13 @@ const App = () => {
         isTrainStation: group.trainCount > group.count / 2,
         groupCount: group.count,
         trainCount: group.trainCount,
-        busRoutes: Array.from(group.busRoutes).sort((a, b) => a.localeCompare(b)).slice(0, 20),
-        railRoutes: Array.from(group.railRoutes).sort((a, b) => a.localeCompare(b)).slice(0, 20),
+        memberStopIds: Array.from(group.memberStopIds).slice(0, 60),
+        busRouteEntries: Array.from(group.busRouteEntriesById.values())
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20),
+        railRouteEntries: Array.from(group.railRouteEntriesById.values())
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20),
       }));
     }
 
@@ -866,8 +1092,9 @@ const App = () => {
           }),
         });
       } else {
-        const ringColor = getStopRingColor(dot.busesPerDay, maxBusesPerDay);
-        const fillColor = dot.isTrainStation ? '#dc2626' : '#2563eb';
+        const frequencyValue = dot.isTrainStation ? Number(dot.railTripsPerDay || 0) : Number(dot.busesPerDay || 0);
+        const ringColor = dot.isTrainStation ? '#dc2626' : '#2563eb';
+        const fillColor = getStopRingColor(frequencyValue, maxBusesPerDay);
         marker = L.circleMarker([dot.lat, dot.lng], {
           pane: 'stopDotsPane',
           radius: isSelected ? 9 : 6,
@@ -897,7 +1124,7 @@ const App = () => {
           isGrouped,
         });
 
-        L.popup({
+        const popup = L.popup({
           closeButton: true,
           autoPan: true,
           className: 'atlas-popup atlas-popup-stop',
@@ -906,6 +1133,45 @@ const App = () => {
           .setLatLng([dot.lat, dot.lng])
           .setContent(popupContent)
           .openOn(map);
+
+        prefetchRouteGeometriesForStop(dot);
+
+        const popupElement = popup.getElement();
+        if (popupElement) {
+          const onRouteClick = (clickEvent) => {
+            const routeButton = clickEvent.target instanceof Element
+              ? clickEvent.target.closest('.route-popup-link')
+              : null;
+
+            if (!routeButton) {
+              return;
+            }
+
+            clickEvent.preventDefault();
+            clickEvent.stopPropagation();
+
+            const routeId = routeButton.getAttribute('data-route-id') || '';
+            const routeName = routeButton.getAttribute('data-route-name') || '';
+            const routeColor = routeButton.getAttribute('data-route-color') || '#16a34a';
+            const preferredStopIds = Array.isArray(dot.memberStopIds) ? dot.memberStopIds.slice(0, 30) : [];
+
+            if (!routeId) {
+              return;
+            }
+
+            drawRouteOnMap({
+              routeId,
+              routeName,
+              fallbackColor: routeColor,
+              preferredStopIds,
+            });
+          };
+
+          popupElement.addEventListener('click', onRouteClick);
+          popup.once('remove', () => {
+            popupElement.removeEventListener('click', onRouteClick);
+          });
+        }
 
         updateStopDots();
       });
@@ -917,7 +1183,7 @@ const App = () => {
       totalInView: visibleDots.length,
       sampledCount: sampled.length,
     });
-  }, [allStopDots, maxBusesPerDay, showBusStops, showTrainStops]);
+  }, [allStopDots, maxBusesPerDay, showBusStops, showTrainStops, drawRouteOnMap, prefetchRouteGeometriesForStop]);
 
   const handleTestDataApi = useCallback(async () => {
     setIsTestingKey(true);
@@ -984,6 +1250,11 @@ const App = () => {
           stopDotsLayerRef.current = null;
         }
 
+        if (activeRouteLineRef.current) {
+          activeRouteLineRef.current.remove();
+          activeRouteLineRef.current = null;
+        }
+
         stopDotsPaneRef.current = null;
 
         if (heatCanvas.current) {
@@ -1008,6 +1279,12 @@ const App = () => {
     updateHeatmap();
     loadAllStopDots();
   }, [updateHeatmap, loadAllStopDots]);
+
+  useEffect(() => () => {
+    if (loadingHideTimerRef.current) {
+      clearTimeout(loadingHideTimerRef.current);
+    }
+  }, []);
 
   useEffect(() => {
     if (!mapInstance.current) {
@@ -1105,6 +1382,23 @@ const App = () => {
                   </span>
                 </button>
 
+                <div className={`rounded-2xl border px-3 py-2 ${showHeatmap ? 'border-emerald-400/30 bg-emerald-500/10' : 'border-white/10 bg-slate-900/60 opacity-70'}`}>
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Heatmap opacity</span>
+                    <span className="text-xs font-semibold text-white">{Math.round(heatmapOpacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.1"
+                    max="1"
+                    step="0.05"
+                    value={heatmapOpacity}
+                    disabled={!showHeatmap}
+                    onChange={(event) => setHeatmapOpacity(clamp(Number(event.target.value), 0.1, 1))}
+                    className="h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-slate-700 accent-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+                  />
+                </div>
+
                 <button
                   type="button"
                   onClick={() => setShowBusStops((previous) => !previous)}
@@ -1168,17 +1462,17 @@ const App = () => {
               </div>
               <div className="mt-4 space-y-4 text-xs text-slate-300">
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-blue-600 shadow-lg shadow-blue-500/20" />
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-blue-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500 shadow-lg shadow-blue-500/20" />
                   <div>
                     <p className="font-semibold text-white">Bus stop</p>
-                    <p>Blue core with a buses/day ring.</p>
+                    <p>Blue ring, center color encodes stop frequency.</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-red-600 shadow-lg shadow-red-500/20" />
+                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500 shadow-lg shadow-red-500/20" />
                   <div>
                     <p className="font-semibold text-white">Train station</p>
-                    <p>Red core with the same activity ring.</p>
+                    <p>Red ring, center color encodes stop frequency.</p>
                   </div>
                 </div>
                 <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
@@ -1189,7 +1483,7 @@ const App = () => {
                   </div>
                 </div>
                 <p className="text-[11px] leading-5 text-slate-400">
-                  The marker ring shifts from red to green according to buses per day.
+                  Ring color shows stop type. Center color shifts from red to green by service frequency.
                 </p>
               </div>
             </section>
@@ -1211,7 +1505,47 @@ const App = () => {
         </aside>
 
         <main className="relative flex-1 overflow-hidden bg-[#dfe7ef] lg:h-full">
-          <div ref={mapContainer} className="absolute inset-0 h-full w-full" />
+          <div
+            ref={mapContainer}
+            className="absolute inset-0 h-full w-full"
+          />
+          {loadingState.active ? (
+            <div className="pointer-events-none absolute inset-0 z-[940] flex items-center justify-center bg-white/10 backdrop-blur-sm px-4">
+              <div className="w-full max-w-xl rounded-3xl border border-white/15 bg-slate-950/80 px-5 py-4 text-slate-50 shadow-2xl shadow-black/25 backdrop-blur-xl">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-[0.3em] text-lime-300/80">Loading data</p>
+                    <p className="mt-1 text-sm font-semibold text-white">{loadingState.message || 'Daten werden geladen...'}</p>
+                  </div>
+                  <div className="rounded-full border border-lime-400/20 bg-lime-400/10 px-3 py-1 text-xs font-semibold text-lime-200">
+                    {Math.round(loadingState.progress)}%
+                  </div>
+                </div>
+                <div className="mt-4 h-2 overflow-hidden rounded-full bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-lime-400 via-emerald-400 to-cyan-300 transition-[width] duration-300 ease-out"
+                    style={{ width: `${clamp(loadingState.progress, 0, 100)}%` }}
+                  />
+                </div>
+                <p className="mt-3 text-xs leading-5 text-slate-300">
+                  Die Karte wird vorbereitet und die Punktdaten werden im Hintergrund aufgebaut.
+                </p>
+              </div>
+            </div>
+          ) : null}
+          {!loadingState.active && routeLoadingState.active ? (
+            <div className="pointer-events-none absolute inset-0 z-[938] flex items-center justify-center px-4">
+              <div className="w-full max-w-md rounded-3xl border border-slate-300/70 bg-white/88 px-5 py-4 text-slate-900 shadow-xl backdrop-blur-md">
+                <div className="flex items-center gap-3">
+                  <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-emerald-500" />
+                  <p className="text-sm font-semibold">{routeLoadingState.message || 'Route wird geladen...'}</p>
+                </div>
+                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-200">
+                  <div className="h-full w-[45%] animate-pulse rounded-full bg-gradient-to-r from-emerald-400 via-lime-400 to-emerald-500" />
+                </div>
+              </div>
+            </div>
+          ) : null}
           <div className="pointer-events-none absolute left-4 top-4 z-[900] w-[18rem] rounded-2xl border border-slate-700/40 bg-slate-950/82 p-3 text-slate-100 shadow-2xl backdrop-blur-md">
             <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-300">Map legend</p>
             <div className="mt-2">
@@ -1224,11 +1558,11 @@ const App = () => {
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
               <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
-                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-blue-600" />
+                <span className="inline-flex h-4 w-4 rounded-full border-2 border-blue-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500" />
                 <span>Bus stop</span>
               </div>
               <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
-                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-red-600" />
+                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500" />
                 <span>Train stop</span>
               </div>
             </div>

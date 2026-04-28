@@ -139,6 +139,10 @@ const CENTRAL_STATION_MIN_MEMBERS = 4
 const MAX_ROUTE_SHAPE_POINTS = 80
 const ROUTE_SEARCH_DEFAULT_LIMIT = 20
 const OSRM_ROUTE_ENDPOINT = 'https://router.project-osrm.org/route/v1/driving/'
+const RAIL_OVERPASS_TIMEOUT_MS = 7000
+const RAIL_STOP_SNAP_MAX_DISTANCE_METERS = 1800
+const RAIL_TRACKS_QUERY_PADDING_DEGREES = 0.08
+const RAILWAY_TYPES_PATTERN = 'rail|light_rail|subway|tram|narrow_gauge|monorail'
 const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
@@ -243,9 +247,18 @@ const parseCsvLine = (line) => {
   return fields
 }
 
-const GTFS_DATASET_DIR = path.join(process.cwd(), 'src/BusStopDataset')
+const GTFS_DATASET_CANDIDATES = [
+  path.join(process.cwd(), 'src/assets/BusStopDataset'),
+  path.join(process.cwd(), 'src/BusStopDataset'),
+]
+const GTFS_DATASET_DIR = GTFS_DATASET_CANDIDATES.find((candidatePath) => fs.existsSync(candidatePath))
+  || GTFS_DATASET_CANDIDATES[0]
 const BUS_ROUTE_TYPES = new Set([3, 11, 700, 701, 702, 704, 715, 716])
 const RAIL_ROUTE_TYPES = new Set([0, 1, 2, 5, 6, 7, 12, 100, 101, 102, 106, 109])
+
+if (!fs.existsSync(GTFS_DATASET_DIR)) {
+  console.warn(`[GTFS] Dataset directory not found at ${GTFS_DATASET_DIR}`)
+}
 
 const parseGtfsNumber = (value, fallback = 0) => {
   const parsed = Number(value)
@@ -324,6 +337,7 @@ const loadGtfsStopMetrics = async () => {
       return {
         stopMetaById: new Map(),
         stopMetricsById: new Map(),
+        routeMetaById: new Map(),
       }
     }
 
@@ -377,6 +391,7 @@ const loadGtfsStopMetrics = async () => {
       let routeTypeIndex = -1
       let routeShortNameIndex = -1
       let routeLongNameIndex = -1
+      let routeColorIndex = -1
       let headerParsed = false
 
       const readRoutes = readline.createInterface({
@@ -395,6 +410,7 @@ const loadGtfsStopMetrics = async () => {
           routeTypeIndex = headers.indexOf('route_type')
           routeShortNameIndex = headers.indexOf('route_short_name')
           routeLongNameIndex = headers.indexOf('route_long_name')
+          routeColorIndex = headers.indexOf('route_color')
           headerParsed = true
           continue
         }
@@ -411,6 +427,7 @@ const loadGtfsStopMetrics = async () => {
           routeType,
           shortName: routeShortNameIndex >= 0 ? String(fields[routeShortNameIndex] || '').trim() : '',
           longName: routeLongNameIndex >= 0 ? String(fields[routeLongNameIndex] || '').trim() : '',
+          color: getDeterministicRouteColor(routeId, routeColorIndex >= 0 ? fields[routeColorIndex] : ''),
         }
 
         routeMetaById.set(routeId, {
@@ -717,6 +734,63 @@ const toDisplayRouteName = (route) => {
   return route.id
 }
 
+let gtfsStopCoordsPromise = null
+
+const loadGtfsStopCoords = async () => {
+  if (gtfsStopCoordsPromise) {
+    return gtfsStopCoordsPromise
+  }
+
+  gtfsStopCoordsPromise = (async () => {
+    const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
+    const stopCoordsById = new Map()
+
+    if (!fs.existsSync(stopsPath)) {
+      return stopCoordsById
+    }
+
+    let headerParsed = false
+    let stopIdIndex = -1
+    let stopLatIndex = -1
+    let stopLonIndex = -1
+
+    const readStops = readline.createInterface({
+      input: fs.createReadStream(stopsPath, { encoding: 'utf-8' }),
+      crlfDelay: Infinity,
+    })
+
+    for await (const line of readStops) {
+      if (!line) {
+        continue
+      }
+
+      if (!headerParsed) {
+        const headers = parseCsvLine(line)
+        stopIdIndex = headers.indexOf('stop_id')
+        stopLatIndex = headers.indexOf('stop_lat')
+        stopLonIndex = headers.indexOf('stop_lon')
+        headerParsed = true
+        continue
+      }
+
+      const fields = parseCsvLine(line)
+      const stopId = stopIdIndex >= 0 ? String(fields[stopIdIndex] || '').trim() : ''
+      const lat = parseGtfsNumber(fields[stopLatIndex], NaN)
+      const lng = parseGtfsNumber(fields[stopLonIndex], NaN)
+
+      if (!stopId || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        continue
+      }
+
+      stopCoordsById.set(stopId, { lat, lng })
+    }
+
+    return stopCoordsById
+  })()
+
+  return gtfsStopCoordsPromise
+}
+
 let gtfsRouteSearchIndexPromise = null
 const routeGeometryCache = new Map()
 
@@ -726,10 +800,36 @@ const loadGtfsRouteSearchIndex = async () => {
   }
 
   gtfsRouteSearchIndexPromise = (async () => {
+    const startTime = performance.now()
     const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
     const routesPath = path.join(GTFS_DATASET_DIR, 'routes.txt')
     const tripsPath = path.join(GTFS_DATASET_DIR, 'trips.txt')
     const stopTimesPath = path.join(GTFS_DATASET_DIR, 'stop_times.txt')
+
+    // Try to load from fast cache first
+    const cacheDir = path.join(process.cwd(), '.gtfs-cache')
+    const routeIndexCachePath = path.join(cacheDir, 'route-index.json')
+    
+    if (fs.existsSync(routeIndexCachePath)) {
+      try {
+        console.log('[GTFS] Loading route index from cache...')
+        const cached = fs.readFileSync(routeIndexCachePath, 'utf-8')
+        const data = JSON.parse(cached)
+        
+        // Reconstruct Maps from JSON
+        const routesById = new Map(data.routesArray)
+        const result = {
+          routes: data.routes,
+          routesById,
+        }
+        
+        console.log(`[GTFS] Route index loaded from cache in ${(performance.now() - startTime).toFixed(0)}ms`)
+        return result
+      } catch (err) {
+        console.log('[GTFS] Cache load failed, rebuilding...')
+        // Fall through to rebuild
+      }
+    }
 
     if (!fs.existsSync(stopsPath) || !fs.existsSync(routesPath) || !fs.existsSync(tripsPath) || !fs.existsSync(stopTimesPath)) {
       return {
@@ -738,22 +838,20 @@ const loadGtfsRouteSearchIndex = async () => {
       }
     }
 
+    console.log('[GTFS] Parsing GTFS files (this may take a moment)...')
+
+    // Parse synchronously with fs.readFileSync for speed
     const stopCoordsById = new Map()
     {
+      const content = fs.readFileSync(stopsPath, 'utf-8')
+      const lines = content.split('\n')
       let headerParsed = false
       let stopIdIndex = -1
       let stopLatIndex = -1
       let stopLonIndex = -1
 
-      const readStops = readline.createInterface({
-        input: fs.createReadStream(stopsPath, { encoding: 'utf-8' }),
-        crlfDelay: Infinity,
-      })
-
-      for await (const line of readStops) {
-        if (!line) {
-          continue
-        }
+      for (const line of lines) {
+        if (!line) continue
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -766,22 +864,21 @@ const loadGtfsRouteSearchIndex = async () => {
 
         const fields = parseCsvLine(line)
         const stopId = stopIdIndex >= 0 ? String(fields[stopIdIndex] || '').trim() : ''
-        if (!stopId) {
-          continue
-        }
+        if (!stopId) continue
 
         const lat = parseGtfsNumber(fields[stopLatIndex], NaN)
         const lng = parseGtfsNumber(fields[stopLonIndex], NaN)
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-          continue
-        }
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue
 
         stopCoordsById.set(stopId, { lat, lng })
       }
+      console.log(`[GTFS] Parsed ${stopCoordsById.size} stops`)
     }
 
     const routesById = new Map()
     {
+      const content = fs.readFileSync(routesPath, 'utf-8')
+      const lines = content.split('\n')
       let headerParsed = false
       let routeIdIndex = -1
       let routeShortNameIndex = -1
@@ -789,15 +886,8 @@ const loadGtfsRouteSearchIndex = async () => {
       let routeTypeIndex = -1
       let routeColorIndex = -1
 
-      const readRoutes = readline.createInterface({
-        input: fs.createReadStream(routesPath, { encoding: 'utf-8' }),
-        crlfDelay: Infinity,
-      })
-
-      for await (const line of readRoutes) {
-        if (!line) {
-          continue
-        }
+      for (const line of lines) {
+        if (!line) continue
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -812,15 +902,10 @@ const loadGtfsRouteSearchIndex = async () => {
 
         const fields = parseCsvLine(line)
         const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
-        if (!routeId) {
-          continue
-        }
+        if (!routeId) continue
 
         const routeType = parseGtfsNumber(fields[routeTypeIndex], 3)
-
-        if (!isBusRouteType(routeType)) {
-          continue
-        }
+        if (!isBusRouteType(routeType) && !isRailRouteType(routeType)) continue
 
         const shortName = routeShortNameIndex >= 0 ? String(fields[routeShortNameIndex] || '').trim() : ''
         const longName = routeLongNameIndex >= 0 ? String(fields[routeLongNameIndex] || '').trim() : ''
@@ -835,23 +920,19 @@ const loadGtfsRouteSearchIndex = async () => {
           stopPoints: [],
         })
       }
+      console.log(`[GTFS] Parsed ${routesById.size} routes`)
     }
 
     const tripRouteById = new Map()
     {
+      const content = fs.readFileSync(tripsPath, 'utf-8')
+      const lines = content.split('\n')
       let headerParsed = false
       let tripIdIndex = -1
       let routeIdIndex = -1
 
-      const readTrips = readline.createInterface({
-        input: fs.createReadStream(tripsPath, { encoding: 'utf-8' }),
-        crlfDelay: Infinity,
-      })
-
-      for await (const line of readTrips) {
-        if (!line) {
-          continue
-        }
+      for (const line of lines) {
+        if (!line) continue
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -865,12 +946,11 @@ const loadGtfsRouteSearchIndex = async () => {
         const tripId = tripIdIndex >= 0 ? String(fields[tripIdIndex] || '').trim() : ''
         const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
 
-        if (!tripId || !routesById.has(routeId)) {
-          continue
-        }
+        if (!tripId || !routesById.has(routeId)) continue
 
         tripRouteById.set(tripId, routeId)
       }
+      console.log(`[GTFS] Parsed ${tripRouteById.size} trips`)
     }
 
     const tripStopCounts = new Map()
@@ -997,7 +1077,27 @@ const loadGtfsRouteSearchIndex = async () => {
     })
 
     routes.sort((a, b) => a.displayName.localeCompare(b.displayName))
-    console.log(`[GTFS] Loaded ${routes.length} searchable bus routes`)
+    console.log(`[GTFS] Loaded ${routes.length} searchable bus/rail routes`)
+
+    // Save cache for next startup
+    try {
+      const cacheDir = path.join(process.cwd(), '.gtfs-cache')
+      if (!fs.existsSync(cacheDir)) {
+        fs.mkdirSync(cacheDir, { recursive: true })
+      }
+      
+      const routeIndexCachePath = path.join(cacheDir, 'route-index.json')
+      const cacheData = {
+        routes,
+        routesArray: Array.from(routesById.entries()),
+      }
+      fs.writeFileSync(routeIndexCachePath, JSON.stringify(cacheData), 'utf-8')
+      console.log('[GTFS] Saved route index cache')
+    } catch (err) {
+      console.warn('[GTFS] Failed to save cache:', err.message)
+    }
+
+    console.log(`[GTFS] Total parsing took ${(performance.now() - startTime).toFixed(0)}ms`)
 
     return {
       routes,
@@ -1008,7 +1108,213 @@ const loadGtfsRouteSearchIndex = async () => {
   return gtfsRouteSearchIndexPromise
 }
 
-const buildRoutePolylineOnRoad = async (stopPoints) => {
+const distanceMeters = (pointA, pointB) => {
+  const dLat = (pointA.lat - pointB.lat) * 111320
+  const avgLatRad = ((pointA.lat + pointB.lat) / 2) * (Math.PI / 180)
+  const metersPerLon = 111320 * Math.cos(avgLatRad)
+  const dLng = (pointA.lng - pointB.lng) * metersPerLon
+  return Math.sqrt((dLat * dLat) + (dLng * dLng))
+}
+
+const buildRailwayRouteQuery = ({ south, west, north, east }) => `
+[out:json][timeout:25];
+(
+  way["railway"~"${RAILWAY_TYPES_PATTERN}"](${south},${west},${north},${east});
+);
+out geom;
+`
+
+const fetchOverpassRailwayPayload = async (query) => {
+  let lastError = null
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const abortController = new AbortController()
+    const timeoutId = setTimeout(() => {
+      abortController.abort()
+    }, RAIL_OVERPASS_TIMEOUT_MS)
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Accept': 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'User-Agent': 'BusStopTracker/1.0',
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: abortController.signal,
+      })
+
+      if (!response.ok) {
+        throw new Error(`Overpass ${endpoint} failed: ${response.status}`)
+      }
+
+      return await response.json()
+    } catch (error) {
+      lastError = error
+    } finally {
+      clearTimeout(timeoutId)
+    }
+  }
+
+  throw lastError || new Error('All Overpass railway endpoints failed.')
+}
+
+const toRailGraphNodeKey = (lat, lng) => `${lat.toFixed(6)}:${lng.toFixed(6)}`
+
+const buildRailGraphFromWays = (elements = []) => {
+  const nodesByKey = new Map()
+  const adjacency = new Map()
+
+  const ensureNode = (lat, lng) => {
+    const key = toRailGraphNodeKey(lat, lng)
+    if (!nodesByKey.has(key)) {
+      nodesByKey.set(key, { lat, lng })
+      adjacency.set(key, [])
+    }
+    return key
+  }
+
+  const linkNodes = (keyA, keyB) => {
+    if (!keyA || !keyB || keyA === keyB) {
+      return
+    }
+
+    const pointA = nodesByKey.get(keyA)
+    const pointB = nodesByKey.get(keyB)
+
+    if (!pointA || !pointB) {
+      return
+    }
+
+    const weight = distanceMeters(pointA, pointB)
+    adjacency.get(keyA).push({ key: keyB, weight })
+    adjacency.get(keyB).push({ key: keyA, weight })
+  }
+
+  elements.forEach((element) => {
+    if (element?.type !== 'way' || !Array.isArray(element.geometry) || element.geometry.length < 2) {
+      return
+    }
+
+    let previousKey = ''
+    element.geometry.forEach((coord) => {
+      const lat = Number(coord?.lat)
+      const lng = Number(coord?.lon)
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return
+      }
+
+      const currentKey = ensureNode(lat, lng)
+      if (previousKey) {
+        linkNodes(previousKey, currentKey)
+      }
+
+      previousKey = currentKey
+    })
+  })
+
+  return {
+    nodesByKey,
+    adjacency,
+  }
+}
+
+const findNearestRailGraphNode = (nodesByKey, point, maxDistanceMeters = RAIL_STOP_SNAP_MAX_DISTANCE_METERS) => {
+  let nearestKey = ''
+  let nearestDistance = Number.POSITIVE_INFINITY
+
+  nodesByKey.forEach((candidate, key) => {
+    const distance = distanceMeters(candidate, point)
+    if (distance < nearestDistance) {
+      nearestDistance = distance
+      nearestKey = key
+    }
+  })
+
+  if (!nearestKey || nearestDistance > maxDistanceMeters) {
+    return ''
+  }
+
+  return nearestKey
+}
+
+const findShortestPathOnRailGraph = (adjacency, startKey, endKey) => {
+  if (!adjacency.has(startKey) || !adjacency.has(endKey)) {
+    return []
+  }
+
+  const distances = new Map()
+  const previous = new Map()
+  const queue = new Set()
+
+  adjacency.forEach((_, key) => {
+    distances.set(key, Number.POSITIVE_INFINITY)
+    queue.add(key)
+  })
+
+  distances.set(startKey, 0)
+
+  while (queue.size > 0) {
+    let currentKey = ''
+    let currentDistance = Number.POSITIVE_INFINITY
+
+    queue.forEach((key) => {
+      const distance = distances.get(key) || Number.POSITIVE_INFINITY
+      if (distance < currentDistance) {
+        currentDistance = distance
+        currentKey = key
+      }
+    })
+
+    if (!currentKey || currentDistance === Number.POSITIVE_INFINITY) {
+      break
+    }
+
+    queue.delete(currentKey)
+
+    if (currentKey === endKey) {
+      break
+    }
+
+    const neighbors = adjacency.get(currentKey) || []
+    neighbors.forEach((neighbor) => {
+      if (!queue.has(neighbor.key)) {
+        return
+      }
+
+      const altDistance = currentDistance + neighbor.weight
+      if (altDistance < (distances.get(neighbor.key) || Number.POSITIVE_INFINITY)) {
+        distances.set(neighbor.key, altDistance)
+        previous.set(neighbor.key, currentKey)
+      }
+    })
+  }
+
+  if ((distances.get(endKey) || Number.POSITIVE_INFINITY) === Number.POSITIVE_INFINITY) {
+    return []
+  }
+
+  const path = []
+  let current = endKey
+
+  while (current) {
+    path.push(current)
+    if (current === startKey) {
+      break
+    }
+    current = previous.get(current)
+  }
+
+  if (path[path.length - 1] !== startKey) {
+    return []
+  }
+
+  return path.reverse()
+}
+
+const buildRoutePolylineOnRail = async (stopPoints) => {
   const points = sampleRouteStops(removeConsecutiveDuplicateCoords(stopPoints))
 
   if (points.length < 2) {
@@ -1018,31 +1324,207 @@ const buildRoutePolylineOnRoad = async (stopPoints) => {
     }
   }
 
-  const coordinates = points.map((point) => `${point.lng},${point.lat}`).join(';')
-  const url = `${OSRM_ROUTE_ENDPOINT}${coordinates}?overview=full&geometries=geojson&steps=false`
+  const bounds = points.reduce((acc, point) => ({
+    south: Math.min(acc.south, point.lat),
+    west: Math.min(acc.west, point.lng),
+    north: Math.max(acc.north, point.lat),
+    east: Math.max(acc.east, point.lng),
+  }), {
+    south: Number.POSITIVE_INFINITY,
+    west: Number.POSITIVE_INFINITY,
+    north: Number.NEGATIVE_INFINITY,
+    east: Number.NEGATIVE_INFINITY,
+  })
+
+  const paddedBounds = {
+    south: bounds.south - RAIL_TRACKS_QUERY_PADDING_DEGREES,
+    west: bounds.west - RAIL_TRACKS_QUERY_PADDING_DEGREES,
+    north: bounds.north + RAIL_TRACKS_QUERY_PADDING_DEGREES,
+    east: bounds.east + RAIL_TRACKS_QUERY_PADDING_DEGREES,
+  }
 
   try {
-    const response = await fetch(url)
+    const overpassPayload = await fetchOverpassRailwayPayload(buildRailwayRouteQuery(paddedBounds))
+    const { nodesByKey, adjacency } = buildRailGraphFromWays(overpassPayload?.elements || [])
 
-    if (!response.ok) {
-      throw new Error(`OSRM failed with ${response.status}`)
+    if (nodesByKey.size < 2) {
+      throw new Error('No usable rail network in queried bounds')
     }
 
-    const payload = await response.json()
-    const geometryCoords = payload?.routes?.[0]?.geometry?.coordinates
+    const snappedNodeKeys = points
+      .map((point) => findNearestRailGraphNode(nodesByKey, point))
+      .filter(Boolean)
 
-    if (!Array.isArray(geometryCoords) || geometryCoords.length < 2) {
-      throw new Error('OSRM returned no usable geometry')
+    if (snappedNodeKeys.length < 2) {
+      throw new Error('Could not snap stops to rail network')
+    }
+
+    const railPolyline = []
+
+    for (let index = 0; index < snappedNodeKeys.length - 1; index += 1) {
+      const startKey = snappedNodeKeys[index]
+      const endKey = snappedNodeKeys[index + 1]
+
+      if (!startKey || !endKey) {
+        continue
+      }
+
+      if (startKey === endKey) {
+        const point = nodesByKey.get(startKey)
+        if (point) {
+          railPolyline.push(point)
+        }
+        continue
+      }
+
+      const segmentKeys = findShortestPathOnRailGraph(adjacency, startKey, endKey)
+
+      if (segmentKeys.length < 2) {
+        const startPoint = nodesByKey.get(startKey)
+        const endPoint = nodesByKey.get(endKey)
+        if (startPoint) {
+          railPolyline.push(startPoint)
+        }
+        if (endPoint) {
+          railPolyline.push(endPoint)
+        }
+        continue
+      }
+
+      segmentKeys.forEach((segmentKey) => {
+        const point = nodesByKey.get(segmentKey)
+        if (point) {
+          railPolyline.push(point)
+        }
+      })
+    }
+
+    const dedupedPolyline = sampleRouteStops(removeConsecutiveDuplicateCoords(railPolyline))
+    if (dedupedPolyline.length < 2) {
+      throw new Error('Rail polyline generation returned less than two points')
+    }
+
+    return {
+      source: 'overpass-rail-geometry',
+      points: dedupedPolyline,
+    }
+  } catch {
+    return {
+      source: 'fallback-stop-line',
+      points,
+    }
+  }
+}
+
+const buildRoutePolylineOnRoad = async (stopPoints) => {
+  const points = sampleRouteStops(removeConsecutiveDuplicateCoords(stopPoints))
+  console.log(`[Route] Building road route with ${points.length} stops`)
+
+  if (points.length < 2) {
+    console.log('[Route] Returning fallback - less than 2 points')
+    return {
+      source: 'fallback-stop-line',
+      points,
+    }
+  }
+
+  // Route between consecutive stops to get real street geometry
+  const fullPolyline = []
+  let segmentsRouted = 0
+  let segmentsFailed = 0
+
+  try {
+    for (let i = 0; i < points.length - 1; i += 1) {
+      const start = points[i]
+      const end = points[i + 1]
+      
+      // Skip if start and end are the same
+      if (start.lat === end.lat && start.lng === end.lng) {
+        fullPolyline.push(start)
+        continue
+      }
+
+      const coordinates = `${start.lng},${start.lat};${end.lng},${end.lat}`
+      const url = `${OSRM_ROUTE_ENDPOINT}${coordinates}?overview=full&geometries=geojson`
+
+      try {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 2000)
+        const response = await fetch(url, { signal: controller.signal })
+        clearTimeout(timeoutId)
+
+        if (!response.ok) {
+          console.warn(`[Route] OSRM failed for segment ${i}: ${response.status}`)
+          segmentsFailed++
+          // Direct line fallback
+          if (fullPolyline.length === 0 || 
+              fullPolyline[fullPolyline.length - 1].lat !== start.lat ||
+              fullPolyline[fullPolyline.length - 1].lng !== start.lng) {
+            fullPolyline.push(start)
+          }
+          fullPolyline.push(end)
+          continue
+        }
+
+        const payload = await response.json()
+        const geometryCoords = payload?.routes?.[0]?.geometry?.coordinates
+
+        if (Array.isArray(geometryCoords) && geometryCoords.length >= 2) {
+          const segmentPoints = geometryCoords
+            .filter((coord) => Array.isArray(coord) && coord.length >= 2)
+            .map((coord) => ({ lat: Number(coord[1]), lng: Number(coord[0]) }))
+            .filter((coord) => Number.isFinite(coord.lat) && Number.isFinite(coord.lng))
+
+          // Add segment points, avoiding duplicates at boundaries
+          for (let j = 0; j < segmentPoints.length; j += 1) {
+            const point = segmentPoints[j]
+            if (fullPolyline.length === 0 || 
+                fullPolyline[fullPolyline.length - 1].lat !== point.lat ||
+                fullPolyline[fullPolyline.length - 1].lng !== point.lng) {
+              fullPolyline.push(point)
+            }
+          }
+          segmentsRouted++
+        } else {
+          console.warn(`[Route] No geometry returned for segment ${i}`)
+          segmentsFailed++
+          // Direct line fallback
+          if (fullPolyline.length === 0 || 
+              fullPolyline[fullPolyline.length - 1].lat !== start.lat ||
+              fullPolyline[fullPolyline.length - 1].lng !== start.lng) {
+            fullPolyline.push(start)
+          }
+          fullPolyline.push(end)
+        }
+      } catch (segmentError) {
+        console.warn(`[Route] Error routing segment ${i}:`, segmentError.message)
+        segmentsFailed++
+        // Direct line fallback
+        if (fullPolyline.length === 0 || 
+            fullPolyline[fullPolyline.length - 1].lat !== start.lat ||
+            fullPolyline[fullPolyline.length - 1].lng !== start.lng) {
+          fullPolyline.push(start)
+        }
+        fullPolyline.push(end)
+      }
+    }
+
+    console.log(`[Route] Routing complete: ${segmentsRouted} successful, ${segmentsFailed} failed, ${fullPolyline.length} total points`)
+
+    if (fullPolyline.length < 2) {
+      console.log('[Route] Fallback: routing failed completely')
+      return {
+        source: 'fallback-stop-line',
+        points,
+      }
     }
 
     return {
       source: 'osrm-road-geometry',
-      points: geometryCoords
-        .filter((coord) => Array.isArray(coord) && coord.length >= 2)
-        .map((coord) => ({ lat: Number(coord[1]), lng: Number(coord[0]) }))
-        .filter((coord) => Number.isFinite(coord.lat) && Number.isFinite(coord.lng)),
+      points: fullPolyline,
     }
-  } catch {
+  } catch (error) {
+    console.error('[Route] Unexpected error in buildRoutePolylineOnRoad:', error)
     return {
       source: 'fallback-stop-line',
       points,
@@ -1083,33 +1565,58 @@ const searchRoutes = async (query, limit = ROUTE_SEARCH_DEFAULT_LIMIT) => {
   }))
 }
 
-const getRouteGeometry = async (routeId) => {
+const getRouteGeometry = async (routeId, options = {}) => {
   const normalizedRouteId = String(routeId || '').trim()
+  console.log(`[RouteGeometry] Getting geometry for route ${normalizedRouteId}`)
+  
   if (!normalizedRouteId) {
     throw new Error('routeId is required')
   }
 
-  if (routeGeometryCache.has(normalizedRouteId)) {
-    return routeGeometryCache.get(normalizedRouteId)
+  const routeCacheKey = normalizedRouteId
+
+  if (routeGeometryCache.has(routeCacheKey)) {
+    console.log(`[RouteGeometry] Returning cached geometry for route ${normalizedRouteId}`)
+    return routeGeometryCache.get(routeCacheKey)
   }
 
+  console.log(`[RouteGeometry] Loading GTFS route search index...`)
+  const indexStartTime = performance.now()
   const { routesById } = await loadGtfsRouteSearchIndex()
+  console.log(`[RouteGeometry] Index loaded in ${(performance.now() - indexStartTime).toFixed(0)}ms`)
+  
   const route = routesById.get(normalizedRouteId)
 
-  if (!route || !Array.isArray(route.stopPoints) || route.stopPoints.length < 2) {
+  if (!route) {
+    throw new Error(`Route ${normalizedRouteId} not found in index`)
+  }
+
+  const targetStopPoints = Array.isArray(route?.stopPoints) ? route.stopPoints : []
+  console.log(`[RouteGeometry] Route has ${targetStopPoints.length} stops`)
+
+  if (targetStopPoints.length < 2) {
     throw new Error('Route not found or missing route geometry')
   }
 
-  const geometry = await buildRoutePolylineOnRoad(route.stopPoints)
+  const isRailRoute = isRailRouteType(route?.routeType)
+  console.log(`[RouteGeometry] Route type: ${isRailRoute ? 'RAIL' : 'BUS'}`)
+  
+  const geometryStartTime = performance.now()
+  const geometry = isRailRoute
+    ? await buildRoutePolylineOnRail(targetStopPoints)
+    : await buildRoutePolylineOnRoad(targetStopPoints)
+  console.log(`[RouteGeometry] Geometry built in ${(performance.now() - geometryStartTime).toFixed(0)}ms, source: ${geometry.source}, points: ${geometry.points?.length || 0}`)
+
   const payload = {
-    routeId: route.id,
-    displayName: route.displayName || toDisplayRouteName(route),
-    color: route.color,
+    routeId: route?.id || normalizedRouteId,
+    displayName: route?.displayName || toDisplayRouteName(route) || normalizedRouteId,
+    color: route?.color || getDeterministicRouteColor(normalizedRouteId),
     source: geometry.source,
     points: geometry.points,
   }
 
-  routeGeometryCache.set(normalizedRouteId, payload)
+  routeGeometryCache.set(routeCacheKey, payload)
+  console.log(`[RouteGeometry] Geometry cached for future requests`)
   return payload
 }
 
@@ -1122,15 +1629,37 @@ let stopPointIndex = {
   buckets: new Map(),
 }
 
+let stopPointIndexPromise = null
+
 const resetStopPointIndex = () => {
   stopPointIndexMeta = { sourceSize: -1 }
   stopPointIndex = {
     points: [],
     buckets: new Map(),
   }
+  stopPointIndexPromise = null
 }
 
 const ensureStopPointIndex = async () => {
+  // Prevent multiple concurrent builds
+  if (stopPointIndexPromise) {
+    console.log('[Index] Index already building/built, returning cached promise')
+    return stopPointIndexPromise
+  }
+
+  console.log('[Index] Starting stop point index build...')
+  const buildStartTime = performance.now()
+  
+  stopPointIndexPromise = (async () => {
+    const result = await buildStopPointIndex()
+    console.log(`[Index] Stop point index built in ${(performance.now() - buildStartTime).toFixed(0)}ms`)
+    return result
+  })()
+
+  return stopPointIndexPromise
+}
+
+const buildStopPointIndex = async () => {
   const sourceStops = getLocalStops()
   const { stopMetaById, stopMetricsById, routeMetaById } = await loadGtfsStopMetrics()
 
@@ -1183,6 +1712,7 @@ const ensureStopPointIndex = async () => {
         sumRailTripsPerDay: 0,
         busRouteIds: new Set(),
         railRouteIds: new Set(),
+        memberStopIds: new Set(),
       })
     }
 
@@ -1190,6 +1720,7 @@ const ensureStopPointIndex = async () => {
     hub.sumLat += lat
     hub.sumLng += lng
     hub.members += 1
+    hub.memberStopIds.add(normalizedId)
     hub.sumBusTripsPerDay += Number(metrics.busTripsPerDay || 0)
     hub.sumRailTripsPerDay += Number(metrics.railTripsPerDay || 0)
 
@@ -1210,16 +1741,28 @@ const ensureStopPointIndex = async () => {
     const busesPerDay = Number(hub.sumBusTripsPerDay.toFixed(1))
     const railTripsPerDay = Number(hub.sumRailTripsPerDay.toFixed(1))
     const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
-    const busRoutes = Array.from(hub.busRouteIds)
-      .map((routeId) => routeMetaById.get(routeId)?.displayName || routeId)
-      .filter(Boolean)
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, 18)
-    const railRoutes = Array.from(hub.railRouteIds)
-      .map((routeId) => routeMetaById.get(routeId)?.displayName || routeId)
-      .filter(Boolean)
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, 18)
+    const busRouteEntries = Array.from(hub.busRouteIds)
+      .map((routeId) => {
+        const routeMeta = routeMetaById.get(routeId)
+        return {
+          id: routeId,
+          name: routeMeta?.displayName || routeId,
+          color: routeMeta?.color || getDeterministicRouteColor(routeId),
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 20)
+    const railRouteEntries = Array.from(hub.railRouteIds)
+      .map((routeId) => {
+        const routeMeta = routeMetaById.get(routeId)
+        return {
+          id: routeId,
+          name: routeMeta?.displayName || routeId,
+          color: routeMeta?.color || getDeterministicRouteColor(routeId),
+        }
+      })
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, 20)
 
     return {
       id: hub.id,
@@ -1230,8 +1773,9 @@ const ensureStopPointIndex = async () => {
       railTripsPerDay,
       isTrainStation,
       stationStopCount: hub.members,
-      busRoutes,
-      railRoutes,
+      busRouteEntries,
+      railRouteEntries,
+      memberStopIds: Array.from(hub.memberStopIds),
     }
   })
 
@@ -1283,13 +1827,18 @@ const samplePoints = (points, maxPoints) => {
 }
 
 const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX_STOP_POINTS_RESPONSE }) => {
+  console.log('[Index] Ensuring stop point index...')
+  const indexTime = performance.now()
   const { buckets } = await ensureStopPointIndex()
+  console.log(`[Index] Index ready in ${(performance.now() - indexTime).toFixed(0)}ms`)
 
   const minLatBucket = Math.floor(south / STOP_POINT_BUCKET_DEGREES)
   const maxLatBucket = Math.floor(north / STOP_POINT_BUCKET_DEGREES)
   const minLngBucket = Math.floor(west / STOP_POINT_BUCKET_DEGREES)
   const maxLngBucket = Math.floor(east / STOP_POINT_BUCKET_DEGREES)
 
+  console.log(`[Index] Querying buckets lat:[${minLatBucket}-${maxLatBucket}] lng:[${minLngBucket}-${maxLngBucket}]`)
+  
   const candidates = []
 
   for (let latBucket = minLatBucket; latBucket <= maxLatBucket; latBucket += 1) {
@@ -1301,6 +1850,9 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
     }
   }
 
+  console.log(`[Index] Found ${candidates.length} candidate points in buckets`)
+
+  const filterTime = performance.now()
   const inBounds = candidates.filter((point) => (
     point.lat >= south
     && point.lat <= north
@@ -1308,8 +1860,10 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
     && point.lng <= east
     && isInsideGermanyBorder(point.lat, point.lng)
   ))
+  console.log(`[Index] Filtered to ${inBounds.length} points in bounds (${(performance.now() - filterTime).toFixed(0)}ms)`)
 
   const sampled = maxPoints <= 0 ? inBounds : samplePoints(inBounds, maxPoints)
+  console.log(`[Index] Sampled to ${sampled.length} points for response`)
 
   return {
     points: sampled,
@@ -1559,41 +2113,99 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
   const url = new URL(req.url, 'http://localhost')
 
   if (url.pathname === '/api/bus-stops/points') {
-    const south = Number(url.searchParams.get('south'))
-    const west = Number(url.searchParams.get('west'))
-    const north = Number(url.searchParams.get('north'))
-    const east = Number(url.searchParams.get('east'))
-    const maxPointsParam = url.searchParams.get('maxPoints')
-    const maxPointsRaw = maxPointsParam === null ? MAX_STOP_POINTS_RESPONSE : Number(maxPointsParam)
-    const maxPoints = Number.isFinite(maxPointsRaw)
-      ? Math.max(0, Math.floor(maxPointsRaw))
-      : MAX_STOP_POINTS_RESPONSE
+    const startTime = performance.now()
+    console.log('[API] /api/bus-stops/points request received')
+    
+    try {
+      const south = Number(url.searchParams.get('south'))
+      const west = Number(url.searchParams.get('west'))
+      const north = Number(url.searchParams.get('north'))
+      const east = Number(url.searchParams.get('east'))
+      const maxPointsParam = url.searchParams.get('maxPoints')
+      const maxPointsRaw = maxPointsParam === null ? MAX_STOP_POINTS_RESPONSE : Number(maxPointsParam)
+      const maxPoints = Number.isFinite(maxPointsRaw)
+        ? Math.max(0, Math.floor(maxPointsRaw))
+        : MAX_STOP_POINTS_RESPONSE
 
-    if (
-      !Number.isFinite(south)
-      || !Number.isFinite(west)
-      || !Number.isFinite(north)
-      || !Number.isFinite(east)
-      || south >= north
-      || west >= east
-    ) {
+      console.log(`[API] Query params - bounds: [${south}, ${west}, ${north}, ${east}], maxPoints: ${maxPoints}`)
+
+      if (
+        !Number.isFinite(south)
+        || !Number.isFinite(west)
+        || !Number.isFinite(north)
+        || !Number.isFinite(east)
+        || south >= north
+        || west >= east
+      ) {
+        console.warn('[API] Invalid bounds parameters')
+        res.statusCode = 400
+        res.setHeader('Content-Type', 'application/json')
+        res.end(JSON.stringify({ error: 'Invalid bounds for stop points query.' }))
+        return
+      }
+
+      console.log('[API] Starting getStopPointsInBounds...')
+      const indexStartTime = performance.now()
+      const payload = await getStopPointsInBounds({
+        south,
+        west,
+        north,
+        east,
+        maxPoints,
+      })
+      const indexTime = performance.now() - indexStartTime
+      console.log(`[API] getStopPointsInBounds completed in ${indexTime.toFixed(0)}ms, found ${payload.points.length}/${payload.totalInView} points`)
+
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify(payload))
+      
+      const totalTime = performance.now() - startTime
+      console.log(`[API] Request completed in ${totalTime.toFixed(0)}ms`)
+    } catch (error) {
+      console.error('[API] Error in /api/bus-stops/points:', error)
+      res.statusCode = 500
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({ error: 'Internal server error' }))
+    }
+    return
+  }
+
+  if (url.pathname === '/api/bus-stops/route-geometry') {
+    const routeId = String(url.searchParams.get('routeId') || '').trim()
+    const stopIds = url.searchParams.getAll('stopId').map((value) => String(value || '').trim()).filter(Boolean)
+    const startTime = performance.now()
+
+    console.log(`[API] /api/bus-stops/route-geometry request: routeId=${routeId}, stopIds=[${stopIds.join(',')}]`)
+
+    if (!routeId) {
+      console.warn('[API] Missing routeId parameter')
       res.statusCode = 400
       res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: 'Invalid bounds for stop points query.' }))
+      res.end(JSON.stringify({ error: 'routeId is required.' }))
       return
     }
 
-    const payload = await getStopPointsInBounds({
-      south,
-      west,
-      north,
-      east,
-      maxPoints,
-    })
-
-    res.statusCode = 200
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(payload))
+    try {
+      console.log('[API] Calling getRouteGeometry...')
+      const payload = await getRouteGeometry(routeId, {
+        preferredStopIds: stopIds,
+      })
+      const duration = performance.now() - startTime
+      console.log(`[API] getRouteGeometry completed in ${duration.toFixed(0)}ms, source: ${payload.source}`)
+      
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify(payload))
+    } catch (error) {
+      const duration = performance.now() - startTime
+      console.error(`[API] Error in getRouteGeometry (${duration.toFixed(0)}ms):`, error)
+      res.statusCode = 404
+      res.setHeader('Content-Type', 'application/json')
+      res.end(JSON.stringify({
+        error: error instanceof Error ? error.message : 'Route geometry not available.',
+      }))
+    }
     return
   }
 
@@ -1610,10 +2222,38 @@ const busStopsApiPlugin = () => ({
   name: 'bus-stops-api',
   configureServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
+    // Warm up heavy indices immediately to avoid slow first request/route click
+    console.log('[BusStopsAPI] Starting index warmup...')
+    const warmupStart = performance.now()
+    
+    Promise.all([
+      ensureStopPointIndex().catch((err) => {
+        console.error('[BusStopsAPI] Failed to warm up stop point index:', err)
+      }),
+      loadGtfsRouteSearchIndex().catch((err) => {
+        console.error('[BusStopsAPI] Failed to warm up route search index:', err)
+      })
+    ]).then(() => {
+      console.log(`[BusStopsAPI] Index warmup completed in ${(performance.now() - warmupStart).toFixed(0)}ms`)
+    })
   },
   configurePreviewServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
-  }
+    // Warm up heavy indices immediately to avoid slow first request/route click
+    console.log('[BusStopsAPI] Starting index warmup...')
+    const warmupStart = performance.now()
+    
+    Promise.all([
+      ensureStopPointIndex().catch((err) => {
+        console.error('[BusStopsAPI] Failed to warm up stop point index:', err)
+      }),
+      loadGtfsRouteSearchIndex().catch((err) => {
+        console.error('[BusStopsAPI] Failed to warm up route search index:', err)
+      })
+    ]).then(() => {
+      console.log(`[BusStopsAPI] Index warmup completed in ${(performance.now() - warmupStart).toFixed(0)}ms`)
+    })
+  },
 })
 
 export default defineConfig({

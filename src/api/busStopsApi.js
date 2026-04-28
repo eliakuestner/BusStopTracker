@@ -45,18 +45,60 @@ export const fetchBusStopDots = async ({ south, west, north, east, maxPoints = 1
     maxPoints: String(maxPoints),
   })
 
-  const response = await fetch(`/api/bus-stops/points?${query.toString()}`)
+  const url = `/api/bus-stops/points?${query.toString()}`
+  console.log(`[API Client] Fetching bus stop dots from ${url}`);
+  const startTime = performance.now();
+
+  try {
+    const response = await fetch(url)
+    const fetchTime = performance.now() - startTime;
+    console.log(`[API Client] Fetch completed in ${fetchTime.toFixed(0)}ms, status: ${response.status}`);
+
+    if (!response.ok) {
+      throw new Error(`Stop points API failed with status ${response.status}`)
+    }
+
+    const payload = await response.json()
+    const points = Array.isArray(payload.points) ? payload.points : [];
+    console.log(`[API Client] Successfully parsed response: ${points.length} points received`);
+    
+    return {
+      points,
+      totalInView: Number(payload.totalInView || 0),
+      sampledCount: Number(payload.sampledCount || 0),
+    }
+  } catch (error) {
+    console.error(`[API Client] Fetch failed after ${(performance.now() - startTime).toFixed(0)}ms:`, error);
+    throw error;
+  }
+}
+
+export const fetchRouteGeometry = (routeId, { stopIds = [] } = {}) => {
+  const query = new URLSearchParams({ routeId: String(routeId || '') })
+  ;(Array.isArray(stopIds) ? stopIds : [])
+    .map((stopId) => String(stopId || '').trim())
+    .filter(Boolean)
+    .slice(0, 30)
+    .forEach((stopId) => {
+      query.append('stopId', stopId)
+    })
+
+  return (async () => {
+  const response = await fetch(`/api/bus-stops/route-geometry?${query.toString()}`)
 
   if (!response.ok) {
-    throw new Error(`Stop points API failed with status ${response.status}`)
+    throw new Error(`Route geometry API failed with status ${response.status}`)
   }
 
   const payload = await response.json()
   return {
+    routeId: String(payload.routeId || ''),
+    displayName: String(payload.displayName || ''),
+    color: String(payload.color || '#16a34a'),
+    source: String(payload.source || 'unknown'),
     points: Array.isArray(payload.points) ? payload.points : [],
-    totalInView: Number(payload.totalInView || 0),
-    sampledCount: Number(payload.sampledCount || 0),
   }
+  })()
 }
 
 export const testDataApiConnection = async () => {
