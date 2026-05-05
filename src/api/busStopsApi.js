@@ -17,13 +17,22 @@ const normalizeSummary = (payload) => {
 
 const fetchInternalSummary = async (refresh = false) => {
   const url = refresh ? `${INTERNAL_API_URL}?refresh=1` : INTERNAL_API_URL
+  const startTime = performance.now()
+  console.log(`[API Client] Fetching heatmap summary from ${url}`)
   const response = await fetch(url)
+  console.log(`[API Client] Heatmap summary response status: ${response.status} in ${(performance.now() - startTime).toFixed(0)}ms`)
 
   if (!response.ok) {
     throw new Error(`Internal API failed with status ${response.status}`)
   }
 
   const payload = await response.json()
+  console.log('[API Client] Heatmap summary payload:', {
+    source: payload.source || 'local-dataset',
+    totalStops: Number(payload?.summary?.totalStops || 0),
+    peakCount: Number(payload?.summary?.peakCount || 0),
+    clusterCount: Number(payload?.summary?.clusterCount || 0),
+  })
   return {
     source: payload.source || 'local-dataset',
     error: payload.error || '',
@@ -33,7 +42,14 @@ const fetchInternalSummary = async (refresh = false) => {
 
 export const fetchDachBusStops = async ({ forceRefresh = false } = {}) => {
   logInfo('fetchDachBusStops called. Refresh:', forceRefresh)
-  return fetchInternalSummary(forceRefresh)
+  const result = await fetchInternalSummary(forceRefresh)
+  logInfo('fetchDachBusStops resolved:', {
+    source: result.source,
+    totalStops: result.summary.totalStops,
+    peakCount: result.summary.peakCount,
+    clusterCount: result.summary.clusterCount,
+  })
+  return result
 }
 
 export const fetchBusStopDots = async ({ south, west, north, east, maxPoints = 12000 }) => {
@@ -84,13 +100,22 @@ export const fetchRouteGeometry = (routeId, { stopIds = [] } = {}) => {
     })
 
   return (async () => {
-  const response = await fetch(`/api/bus-stops/route-geometry?${query.toString()}`)
+  const url = `/api/bus-stops/route-geometry?${query.toString()}`
+  console.log(`[API Client] Fetching route geometry from ${url}`)
+  const startTime = performance.now()
+  const response = await fetch(url)
+  console.log(`[API Client] Route geometry response status: ${response.status} in ${(performance.now() - startTime).toFixed(0)}ms`)
 
   if (!response.ok) {
     throw new Error(`Route geometry API failed with status ${response.status}`)
   }
 
   const payload = await response.json()
+  console.log('[API Client] Route geometry payload:', {
+    routeId: String(payload.routeId || routeId || ''),
+    source: String(payload.source || 'unknown'),
+    points: Array.isArray(payload.points) ? payload.points.length : 0,
+  })
   return {
     routeId: String(payload.routeId || ''),
     displayName: String(payload.displayName || ''),

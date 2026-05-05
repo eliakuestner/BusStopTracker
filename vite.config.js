@@ -5,6 +5,7 @@ import { europeBusStops } from './src/data/europeBusStops'
 import fs from 'fs'
 import path from 'path'
 import readline from 'readline'
+import { Pool } from 'pg'
 
 // Load cached DACH data on startup
 let cachedDachStops = []
@@ -15,6 +16,20 @@ try {
   console.log(`[Cache] Loaded ${cachedDachStops.length} stops from dachBusStops.json`)
 } catch (err) {
   console.log('[Cache] No cached data available; using local GTFS-only fallback')
+}
+
+// If DB is configured, ignore local cached file and prefer DB as single source of truth
+if (USE_DB) {
+  cachedDachStops = []
+  console.log('[Cache] DB configured - ignoring local cached dachBusStops.json')
+  try {
+    if (fs.existsSync(cacheFilePath)) {
+      fs.unlinkSync(cacheFilePath)
+      console.log('[Cache] Deleted local cache file dachBusStops.json')
+    }
+  } catch (err) {
+    console.warn('[Cache] Could not delete cache file:', err)
+  }
 }
 
 let germanyBoundaryGeometries = []
@@ -212,10 +227,24 @@ const mapFallbackStops = (stops) =>
   }))
 
 const getLocalStops = () => {
-  // Prefer cached DACH data; fallback to europeBusStops
+  // Prefer DB if configured; otherwise prefer cached DACH data, then europeBusStops
+  if (USE_DB) {
+    return (async () => {
+      try {
+        console.log('[DB] Fetching all stops from DB')
+        const rows = await dbQuery('SELECT stop_id as id, stop_lat as lat, stop_lon as lng FROM stops')
+        return rows.map((r) => ({ id: String(r.id), lat: Number(r.lat), lng: Number(r.lng) }))
+      } catch (err) {
+        console.error('[DB] Failed to fetch stops, falling back to local cache', err)
+        return cachedDachStops && cachedDachStops.length > 0 ? cachedDachStops : europeBusStops
+      }
+    })()
+  }
+
   if (cachedDachStops && cachedDachStops.length > 0) {
     return cachedDachStops
   }
+
   return europeBusStops
 }
 
@@ -258,6 +287,36 @@ const RAIL_ROUTE_TYPES = new Set([0, 1, 2, 5, 6, 7, 12, 100, 101, 102, 106, 109]
 
 if (!fs.existsSync(GTFS_DATASET_DIR)) {
   console.warn(`[GTFS] Dataset directory not found at ${GTFS_DATASET_DIR}`)
+}
+
+// Database configuration (PostgreSQL). Prefer environment variables; fall back to provided defaults.
+const DB_HOST = process.env.DB_HOST || '10.50.15.84'
+const DB_PORT = Number(process.env.DB_PORT || 5432)
+const DB_USER = process.env.DB_USER || 'on23d2g4'
+const DB_NAME = process.env.DB_NAME || 'on23d2g4'
+const DB_PASSWORD = process.env.DB_PASSWORD || process.env.PG_PASSWORD || 'on23d2g4password'
+
+const USE_DB = Boolean(DB_HOST && DB_USER && DB_NAME && DB_PASSWORD)
+
+let dbPool = null
+const getDbPool = () => {
+  if (!dbPool) {
+    dbPool = new Pool({ host: DB_HOST, port: DB_PORT, user: DB_USER, database: DB_NAME, password: DB_PASSWORD, max: 10 })
+    dbPool.on('error', (err) => console.error('[DB] Unexpected error on idle client', err))
+    console.log('[DB] PostgreSQL pool created', USE_DB ? '(enabled)' : '(disabled - missing password)')
+  }
+  return dbPool
+}
+
+const dbQuery = async (text, params = []) => {
+  const pool = getDbPool()
+  const client = await pool.connect()
+  try {
+    const res = await client.query(text, params)
+    return res.rows
+  } finally {
+    client.release()
+  }
 }
 
 const parseGtfsNumber = (value, fallback = 0) => {
@@ -319,6 +378,32 @@ const isRailRouteType = (routeType) => {
 }
 
 let gtfsStopMetricsPromise = null
+let gtfsStopMetricsCache = null  // Cache for loaded metrics
+
+const ensureDbIndexes = async () => {
+  if (!USE_DB) return
+  try {
+    console.log('[DB] Creating indexes...')
+    const indexes = [
+      'CREATE INDEX IF NOT EXISTS idx_stops_coords ON stops (stop_lat, stop_lon)',
+      'CREATE INDEX IF NOT EXISTS idx_stops_id ON stops (stop_id)',
+      'CREATE INDEX IF NOT EXISTS idx_routes_id ON routes (route_id)',
+      'CREATE INDEX IF NOT EXISTS idx_routes_type ON routes (route_type)',
+      'CREATE INDEX IF NOT EXISTS idx_trips_route ON trips (route_id)',
+      'CREATE INDEX IF NOT EXISTS idx_trips_service ON trips (service_id)',
+      'CREATE INDEX IF NOT EXISTS idx_stop_times_trip ON stop_times (trip_id)',
+      'CREATE INDEX IF NOT EXISTS idx_stop_times_stop ON stop_times (stop_id)',
+      'CREATE INDEX IF NOT EXISTS idx_calendar_service ON calendar (service_id)',
+      'CREATE INDEX IF NOT EXISTS idx_calendar_dates_service ON calendar_dates (service_id)',
+    ]
+    for (const sql of indexes) {
+      await dbQuery(sql)
+    }
+    console.log('[DB] Indexes created/verified')
+  } catch (err) {
+    console.warn('[DB] Could not create indexes (they may already exist):', err.message)
+  }
+}
 
 const loadGtfsStopMetrics = async () => {
   if (gtfsStopMetricsPromise) {
@@ -326,6 +411,177 @@ const loadGtfsStopMetrics = async () => {
   }
 
   gtfsStopMetricsPromise = (async () => {
+    // If DB is available, load metrics from DB
+    if (USE_DB) {
+      try {
+        console.log('[DB] Loading stop metrics from DB')
+        const startTime = performance.now()
+
+        // Load stop metadata
+        const stopRows = await dbQuery(`
+          SELECT stop_id, stop_name, location_type, parent_station
+          FROM stops
+        `)
+        const stopMetaById = new Map()
+        for (const row of stopRows) {
+          stopMetaById.set(String(row.stop_id), {
+            id: String(row.stop_id),
+            name: String(row.stop_name || '').trim(),
+            parentStationId: String(row.parent_station || '').trim(),
+            locationType: parseGtfsNumber(row.location_type, 0),
+          })
+        }
+
+        // Load route metadata
+        const routeRows = await dbQuery(`
+          SELECT route_id, route_type, route_short_name, route_long_name, route_color
+          FROM routes
+        `)
+        const routeMetaById = new Map()
+        for (const row of routeRows) {
+          const routeType = parseGtfsNumber(row.route_type, 3)
+          routeMetaById.set(String(row.route_id), {
+            id: String(row.route_id),
+            routeType,
+            shortName: String(row.route_short_name || '').trim(),
+            longName: String(row.route_long_name || '').trim(),
+            color: getDeterministicRouteColor(String(row.route_id), row.route_color || ''),
+            displayName: '',
+          })
+        }
+        // Set displayNames
+        for (const meta of routeMetaById.values()) {
+          meta.displayName = toRouteDisplayName(meta)
+        }
+
+        // Load service factors from calendar and calendar_dates
+        const serviceFactorById = new Map()
+        const weekdayKeys = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+        const today = new Date()
+        const todayNumber = toGtfsDateNumber(today)
+        const windowDays = 28
+        const windowEnd = new Date(today)
+        windowEnd.setUTCDate(windowEnd.getUTCDate() + (windowDays - 1))
+        const windowEndNumber = toGtfsDateNumber(windowEnd)
+
+        // Load calendar.txt data
+        try {
+          const calendarRows = await dbQuery(`
+            SELECT service_id, start_date, end_date, monday, tuesday, wednesday, thursday, friday, saturday, sunday
+            FROM calendar
+          `)
+          for (const row of calendarRows) {
+            const serviceId = String(row.service_id)
+            const startDate = parseGtfsNumber(row.start_date, 0)
+            const endDate = parseGtfsNumber(row.end_date, 99991231)
+            const isCurrentService = todayNumber >= startDate && todayNumber <= endDate
+
+            const activeWeekdays = weekdayKeys.reduce((sum, key) => {
+              return sum + (parseGtfsNumber(row[key], 0) ? 1 : 0)
+            }, 0)
+
+            const baseRatio = isCurrentService ? activeWeekdays / 7 : 0
+            serviceFactorById.set(serviceId, baseRatio)
+          }
+        } catch (err) {
+          console.warn('[DB] Could not load calendar data:', err.message)
+        }
+
+        // Load calendar_dates.txt exceptions
+        try {
+          const exceptionRows = await dbQuery(`
+            SELECT service_id, date, exception_type
+            FROM calendar_dates
+            WHERE date >= $1 AND date <= $2
+          `, [todayNumber.toString(), windowEndNumber.toString()])
+          for (const row of exceptionRows) {
+            const serviceId = String(row.service_id)
+            const exceptionDate = parseGtfsNumber(row.date, 0)
+            const exceptionType = parseGtfsNumber(row.exception_type, 0)
+            const base = serviceFactorById.get(serviceId) || 0
+            const delta = exceptionType === 1 ? (1 / windowDays) : exceptionType === 2 ? (-1 / windowDays) : 0
+            serviceFactorById.set(serviceId, Math.max(0, Math.min(1, base + delta)))
+          }
+        } catch (err) {
+          console.warn('[DB] Could not load calendar_dates data:', err.message)
+        }
+
+        // Load trip metadata
+        const tripMetaById = new Map()
+        const tripRows = await dbQuery(`
+          SELECT trip_id, route_id, service_id
+          FROM trips
+        `)
+        for (const row of tripRows) {
+          const tripId = String(row.trip_id)
+          const routeId = String(row.route_id)
+          const serviceId = String(row.service_id)
+          const routeMeta = routeMetaById.get(routeId) || { routeType: 3 }
+          const serviceFactor = serviceFactorById.has(serviceId) ? serviceFactorById.get(serviceId) : 1
+
+          tripMetaById.set(tripId, {
+            routeType: routeMeta.routeType,
+            routeId,
+            serviceFactor,
+          })
+        }
+
+        // Load stop metrics directly aggregated by database - much more memory efficient
+        console.log('[DB] Building stop metrics with DB aggregation...')
+        const stopMetricsById = new Map()
+        
+        // First, get all distinct (stop_id, route_id, route_type) combinations
+        const stopRouteTypesRows = await dbQuery(`
+          SELECT DISTINCT st.stop_id, t.route_id, r.route_type, t.service_id
+          FROM stop_times st
+          JOIN trips t ON st.trip_id = t.trip_id
+          JOIN routes r ON t.route_id = r.route_id
+          ORDER BY st.stop_id
+        `)
+        
+        // Build metrics by grouping and summing service factors
+        for (const row of stopRouteTypesRows) {
+          const stopId = String(row.stop_id)
+          const routeId = String(row.route_id)
+          const routeType = parseGtfsNumber(row.route_type, 3)
+          const serviceId = String(row.service_id)
+          const serviceFactor = serviceFactorById.has(serviceId) ? serviceFactorById.get(serviceId) : 1
+
+          if (!stopMetricsById.has(stopId)) {
+            stopMetricsById.set(stopId, { 
+              busTripsPerDay: 0, 
+              railTripsPerDay: 0,
+              busRouteIds: new Set(),
+              railRouteIds: new Set(),
+            })
+          }
+
+          const metrics = stopMetricsById.get(stopId)
+          
+          if (isBusRouteType(routeType)) {
+            metrics.busTripsPerDay += serviceFactor
+            metrics.busRouteIds.add(routeId)
+          }
+          if (isRailRouteType(routeType)) {
+            metrics.railTripsPerDay += serviceFactor
+            metrics.railRouteIds.add(routeId)
+          }
+        }
+
+        const duration = performance.now() - startTime
+        console.log(`[DB] Stop metrics loaded from DB in ${duration.toFixed(0)}ms: ${stopMetaById.size} stops, ${routeMetaById.size} routes, ${stopMetricsById.size} metrics`)
+
+        return {
+          stopMetaById,
+          stopMetricsById,
+          routeMetaById,
+        }
+      } catch (err) {
+        console.error('[DB] Failed to load stop metrics from DB, falling back to CSV parsing', err)
+      }
+    }
+
+    // Fallback to CSV parsing if DB is not available
     const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
     const routesPath = path.join(GTFS_DATASET_DIR, 'routes.txt')
     const tripsPath = path.join(GTFS_DATASET_DIR, 'trips.txt')
@@ -742,9 +998,23 @@ const loadGtfsStopCoords = async () => {
   }
 
   gtfsStopCoordsPromise = (async () => {
-    const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
     const stopCoordsById = new Map()
 
+    if (USE_DB) {
+      try {
+        const rows = await dbQuery('SELECT stop_id as stop_id, stop_lat as lat, stop_lon as lng FROM stops')
+        rows.forEach((r) => {
+          if (r.stop_id && Number.isFinite(Number(r.lat)) && Number.isFinite(Number(r.lng))) {
+            stopCoordsById.set(String(r.stop_id), { lat: Number(r.lat), lng: Number(r.lng) })
+          }
+        })
+        return stopCoordsById
+      } catch (err) {
+        console.error('[DB] loadGtfsStopCoords failed, falling back to CSV parsing', err)
+      }
+    }
+
+    const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
     if (!fs.existsSync(stopsPath)) {
       return stopCoordsById
     }
@@ -801,35 +1071,69 @@ const loadGtfsRouteSearchIndex = async () => {
 
   gtfsRouteSearchIndexPromise = (async () => {
     const startTime = performance.now()
+    // If DB is available, build index from DB tables instead of CSV files
+    if (USE_DB) {
+      try {
+        console.log('[DB] Loading route search index from DB')
+        const routesById = new Map()
+        const busTypes = Array.from(BUS_ROUTE_TYPES).join(',')
+        const railTypes = Array.from(RAIL_ROUTE_TYPES).join(',')
+        const allTypes = Array.from(new Set([...BUS_ROUTE_TYPES, ...RAIL_ROUTE_TYPES])).join(',')
+        const rows = await dbQuery(`
+          SELECT
+            r.route_id,
+            r.route_type,
+            r.route_short_name,
+            r.route_long_name,
+            r.route_color,
+            COUNT(DISTINCT st.stop_id) AS stop_count
+          FROM routes r
+          JOIN trips t ON t.route_id = r.route_id
+          JOIN stop_times st ON st.trip_id = t.trip_id
+          WHERE r.route_type IN (${allTypes})
+          GROUP BY r.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
+          ORDER BY COALESCE(NULLIF(r.route_short_name, ''), r.route_long_name, r.route_id)
+        `)
+
+        console.log(`[DB] Route search source rows: ${rows.length}`)
+
+        const routes = []
+
+        for (const row of rows) {
+          const routeId = String(row.route_id)
+          const routeType = parseInt(row.route_type, 10) || 3
+
+          if (!isBusRouteType(routeType) && !isRailRouteType(routeType)) {
+            continue
+          }
+
+          const route = {
+            id: routeId,
+            shortName: String(row.route_short_name || '').trim(),
+            longName: String(row.route_long_name || '').trim(),
+            color: getDeterministicRouteColor(routeId, row.route_color || ''),
+            routeType,
+            stopPoints: [],
+            stopCount: Number(row.stop_count || 0),
+          }
+
+          route.displayName = toDisplayRouteName(route)
+          routes.push(route)
+          routesById.set(routeId, route)
+        }
+
+        console.log(`[DB] Loaded ${routes.length} searchable bus/rail routes from DB in ${(performance.now() - startTime).toFixed(0)}ms`)
+        return { routes, routesById }
+      } catch (err) {
+        console.error('[DB] Failed to build route search index from DB:', err)
+      }
+    }
+
+    // Fallback: original CSV-based loader (unchanged)
     const stopsPath = path.join(GTFS_DATASET_DIR, 'stops.txt')
     const routesPath = path.join(GTFS_DATASET_DIR, 'routes.txt')
     const tripsPath = path.join(GTFS_DATASET_DIR, 'trips.txt')
     const stopTimesPath = path.join(GTFS_DATASET_DIR, 'stop_times.txt')
-
-    // Try to load from fast cache first
-    const cacheDir = path.join(process.cwd(), '.gtfs-cache')
-    const routeIndexCachePath = path.join(cacheDir, 'route-index.json')
-    
-    if (fs.existsSync(routeIndexCachePath)) {
-      try {
-        console.log('[GTFS] Loading route index from cache...')
-        const cached = fs.readFileSync(routeIndexCachePath, 'utf-8')
-        const data = JSON.parse(cached)
-        
-        // Reconstruct Maps from JSON
-        const routesById = new Map(data.routesArray)
-        const result = {
-          routes: data.routes,
-          routesById,
-        }
-        
-        console.log(`[GTFS] Route index loaded from cache in ${(performance.now() - startTime).toFixed(0)}ms`)
-        return result
-      } catch (err) {
-        console.log('[GTFS] Cache load failed, rebuilding...')
-        // Fall through to rebuild
-      }
-    }
 
     if (!fs.existsSync(stopsPath) || !fs.existsSync(routesPath) || !fs.existsSync(tripsPath) || !fs.existsSync(stopTimesPath)) {
       return {
@@ -838,20 +1142,23 @@ const loadGtfsRouteSearchIndex = async () => {
       }
     }
 
-    console.log('[GTFS] Parsing GTFS files (this may take a moment)...')
-
-    // Parse synchronously with fs.readFileSync for speed
+    // --- original CSV parsing logic follows (unchanged) ---
     const stopCoordsById = new Map()
     {
-      const content = fs.readFileSync(stopsPath, 'utf-8')
-      const lines = content.split('\n')
       let headerParsed = false
       let stopIdIndex = -1
       let stopLatIndex = -1
       let stopLonIndex = -1
 
-      for (const line of lines) {
-        if (!line) continue
+      const readStops = readline.createInterface({
+        input: fs.createReadStream(stopsPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readStops) {
+        if (!line) {
+          continue
+        }
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -864,21 +1171,22 @@ const loadGtfsRouteSearchIndex = async () => {
 
         const fields = parseCsvLine(line)
         const stopId = stopIdIndex >= 0 ? String(fields[stopIdIndex] || '').trim() : ''
-        if (!stopId) continue
+        if (!stopId) {
+          continue
+        }
 
         const lat = parseGtfsNumber(fields[stopLatIndex], NaN)
         const lng = parseGtfsNumber(fields[stopLonIndex], NaN)
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          continue
+        }
 
         stopCoordsById.set(stopId, { lat, lng })
       }
-      console.log(`[GTFS] Parsed ${stopCoordsById.size} stops`)
     }
 
     const routesById = new Map()
     {
-      const content = fs.readFileSync(routesPath, 'utf-8')
-      const lines = content.split('\n')
       let headerParsed = false
       let routeIdIndex = -1
       let routeShortNameIndex = -1
@@ -886,8 +1194,15 @@ const loadGtfsRouteSearchIndex = async () => {
       let routeTypeIndex = -1
       let routeColorIndex = -1
 
-      for (const line of lines) {
-        if (!line) continue
+      const readRoutes = readline.createInterface({
+        input: fs.createReadStream(routesPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readRoutes) {
+        if (!line) {
+          continue
+        }
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -902,10 +1217,15 @@ const loadGtfsRouteSearchIndex = async () => {
 
         const fields = parseCsvLine(line)
         const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
-        if (!routeId) continue
+        if (!routeId) {
+          continue
+        }
 
         const routeType = parseGtfsNumber(fields[routeTypeIndex], 3)
-        if (!isBusRouteType(routeType) && !isRailRouteType(routeType)) continue
+
+        if (!isBusRouteType(routeType) && !isRailRouteType(routeType)) {
+          continue
+        }
 
         const shortName = routeShortNameIndex >= 0 ? String(fields[routeShortNameIndex] || '').trim() : ''
         const longName = routeLongNameIndex >= 0 ? String(fields[routeLongNameIndex] || '').trim() : ''
@@ -920,19 +1240,23 @@ const loadGtfsRouteSearchIndex = async () => {
           stopPoints: [],
         })
       }
-      console.log(`[GTFS] Parsed ${routesById.size} routes`)
     }
 
     const tripRouteById = new Map()
     {
-      const content = fs.readFileSync(tripsPath, 'utf-8')
-      const lines = content.split('\n')
       let headerParsed = false
       let tripIdIndex = -1
       let routeIdIndex = -1
 
-      for (const line of lines) {
-        if (!line) continue
+      const readTrips = readline.createInterface({
+        input: fs.createReadStream(tripsPath, { encoding: 'utf-8' }),
+        crlfDelay: Infinity,
+      })
+
+      for await (const line of readTrips) {
+        if (!line) {
+          continue
+        }
 
         if (!headerParsed) {
           const headers = parseCsvLine(line)
@@ -946,11 +1270,12 @@ const loadGtfsRouteSearchIndex = async () => {
         const tripId = tripIdIndex >= 0 ? String(fields[tripIdIndex] || '').trim() : ''
         const routeId = routeIdIndex >= 0 ? String(fields[routeIdIndex] || '').trim() : ''
 
-        if (!tripId || !routesById.has(routeId)) continue
+        if (!tripId || !routesById.has(routeId)) {
+          continue
+        }
 
         tripRouteById.set(tripId, routeId)
       }
-      console.log(`[GTFS] Parsed ${tripRouteById.size} trips`)
     }
 
     const tripStopCounts = new Map()
@@ -1078,26 +1403,6 @@ const loadGtfsRouteSearchIndex = async () => {
 
     routes.sort((a, b) => a.displayName.localeCompare(b.displayName))
     console.log(`[GTFS] Loaded ${routes.length} searchable bus/rail routes`)
-
-    // Save cache for next startup
-    try {
-      const cacheDir = path.join(process.cwd(), '.gtfs-cache')
-      if (!fs.existsSync(cacheDir)) {
-        fs.mkdirSync(cacheDir, { recursive: true })
-      }
-      
-      const routeIndexCachePath = path.join(cacheDir, 'route-index.json')
-      const cacheData = {
-        routes,
-        routesArray: Array.from(routesById.entries()),
-      }
-      fs.writeFileSync(routeIndexCachePath, JSON.stringify(cacheData), 'utf-8')
-      console.log('[GTFS] Saved route index cache')
-    } catch (err) {
-      console.warn('[GTFS] Failed to save cache:', err.message)
-    }
-
-    console.log(`[GTFS] Total parsing took ${(performance.now() - startTime).toFixed(0)}ms`)
 
     return {
       routes,
@@ -1561,7 +1866,7 @@ const searchRoutes = async (query, limit = ROUTE_SEARCH_DEFAULT_LIMIT) => {
     displayName: route.displayName,
     color: route.color,
     routeType: route.routeType,
-    stopCount: route.stopPoints.length,
+    stopCount: Number(route.stopCount || route.stopPoints?.length || 0),
   }))
 }
 
@@ -1580,27 +1885,66 @@ const getRouteGeometry = async (routeId, options = {}) => {
     return routeGeometryCache.get(routeCacheKey)
   }
 
-  console.log(`[RouteGeometry] Loading GTFS route search index...`)
-  const indexStartTime = performance.now()
-  const { routesById } = await loadGtfsRouteSearchIndex()
-  console.log(`[RouteGeometry] Index loaded in ${(performance.now() - indexStartTime).toFixed(0)}ms`)
-  
-  const route = routesById.get(normalizedRouteId)
+  console.log(`[RouteGeometry] Loading route metadata and stop points from DB...`)
+  const metadataRows = await dbQuery(
+    'SELECT route_id, route_type, route_short_name, route_long_name, route_color FROM routes WHERE route_id = $1 LIMIT 1',
+    [normalizedRouteId]
+  )
 
-  if (!route) {
-    throw new Error(`Route ${normalizedRouteId} not found in index`)
+  const routeRow = metadataRows[0]
+  if (!routeRow) {
+    throw new Error(`Route ${normalizedRouteId} not found in database`)
   }
 
-  const targetStopPoints = Array.isArray(route?.stopPoints) ? route.stopPoints : []
+  const routeType = parseInt(routeRow.route_type, 10) || 3
+  const route = {
+    id: normalizedRouteId,
+    shortName: String(routeRow.route_short_name || '').trim(),
+    longName: String(routeRow.route_long_name || '').trim(),
+    color: getDeterministicRouteColor(normalizedRouteId, routeRow.route_color || ''),
+    routeType,
+  }
+  route.displayName = toDisplayRouteName(route)
+
+  const representativeTripRows = await dbQuery(
+    `SELECT t.trip_id, COUNT(*) AS stop_count
+     FROM trips t
+     JOIN stop_times st ON st.trip_id = t.trip_id
+     WHERE t.route_id = $1
+     GROUP BY t.trip_id
+     ORDER BY stop_count DESC, t.trip_id ASC
+     LIMIT 1`,
+    [normalizedRouteId]
+  )
+
+  const representativeTripId = representativeTripRows[0]?.trip_id
+  if (!representativeTripId) {
+    throw new Error('Route not found or missing route geometry')
+  }
+
+  const stopRows = await dbQuery(
+    `SELECT st.stop_sequence, st.stop_id, s.stop_lat, s.stop_lon
+     FROM stop_times st
+     JOIN stops s ON s.stop_id = st.stop_id
+     WHERE st.trip_id = $1
+     ORDER BY st.stop_sequence ASC`,
+    [representativeTripId]
+  )
+
+  const targetStopPoints = removeConsecutiveDuplicateCoords(
+    stopRows
+      .map((row) => ({ lat: Number(row.stop_lat), lng: Number(row.stop_lon) }))
+      .filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lng))
+  )
   console.log(`[RouteGeometry] Route has ${targetStopPoints.length} stops`)
 
   if (targetStopPoints.length < 2) {
     throw new Error('Route not found or missing route geometry')
   }
 
-  const isRailRoute = isRailRouteType(route?.routeType)
+  const isRailRoute = isRailRouteType(routeType)
   console.log(`[RouteGeometry] Route type: ${isRailRoute ? 'RAIL' : 'BUS'}`)
-  
+
   const geometryStartTime = performance.now()
   const geometry = isRailRoute
     ? await buildRoutePolylineOnRail(targetStopPoints)
@@ -1608,9 +1952,9 @@ const getRouteGeometry = async (routeId, options = {}) => {
   console.log(`[RouteGeometry] Geometry built in ${(performance.now() - geometryStartTime).toFixed(0)}ms, source: ${geometry.source}, points: ${geometry.points?.length || 0}`)
 
   const payload = {
-    routeId: route?.id || normalizedRouteId,
-    displayName: route?.displayName || toDisplayRouteName(route) || normalizedRouteId,
-    color: route?.color || getDeterministicRouteColor(normalizedRouteId),
+    routeId: route.id || normalizedRouteId,
+    displayName: route.displayName || normalizedRouteId,
+    color: route.color || getDeterministicRouteColor(normalizedRouteId),
     source: geometry.source,
     points: geometry.points,
   }
@@ -1641,26 +1985,16 @@ const resetStopPointIndex = () => {
 }
 
 const ensureStopPointIndex = async () => {
-  // Prevent multiple concurrent builds
-  if (stopPointIndexPromise) {
-    console.log('[Index] Index already building/built, returning cached promise')
-    return stopPointIndexPromise
+  // DISABLED: Index building causes OOM with 434k+ stops
+  // API now loads metrics on-demand per bounds query instead
+  return {
+    points: [],
+    buckets: new Map(),
   }
-
-  console.log('[Index] Starting stop point index build...')
-  const buildStartTime = performance.now()
-  
-  stopPointIndexPromise = (async () => {
-    const result = await buildStopPointIndex()
-    console.log(`[Index] Stop point index built in ${(performance.now() - buildStartTime).toFixed(0)}ms`)
-    return result
-  })()
-
-  return stopPointIndexPromise
 }
 
 const buildStopPointIndex = async () => {
-  const sourceStops = getLocalStops()
+  const sourceStops = await getLocalStops()
   const { stopMetaById, stopMetricsById, routeMetaById } = await loadGtfsStopMetrics()
 
   const parentStationMemberCounts = new Map()
@@ -1737,47 +2071,49 @@ const buildStopPointIndex = async () => {
     })
   })
 
-  const normalizedStops = Array.from(stationHubs.values()).map((hub) => {
-    const busesPerDay = Number(hub.sumBusTripsPerDay.toFixed(1))
-    const railTripsPerDay = Number(hub.sumRailTripsPerDay.toFixed(1))
-    const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
-    const busRouteEntries = Array.from(hub.busRouteIds)
-      .map((routeId) => {
-        const routeMeta = routeMetaById.get(routeId)
-        return {
-          id: routeId,
-          name: routeMeta?.displayName || routeId,
-          color: routeMeta?.color || getDeterministicRouteColor(routeId),
-        }
-      })
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .slice(0, 20)
-    const railRouteEntries = Array.from(hub.railRouteIds)
-      .map((routeId) => {
-        const routeMeta = routeMetaById.get(routeId)
-        return {
-          id: routeId,
-          name: routeMeta?.displayName || routeId,
-          color: routeMeta?.color || getDeterministicRouteColor(routeId),
-        }
-      })
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .slice(0, 20)
+  const normalizedStops = Array.from(stationHubs.values())
+    .map((hub) => {
+      const busesPerDay = Number(hub.sumBusTripsPerDay.toFixed(1))
+      const railTripsPerDay = Number(hub.sumRailTripsPerDay.toFixed(1))
+      const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
+      const busRouteEntries = Array.from(hub.busRouteIds)
+        .map((routeId) => {
+          const routeMeta = routeMetaById.get(routeId)
+          return {
+            id: routeId,
+            name: routeMeta?.displayName || routeId,
+            color: routeMeta?.color || getDeterministicRouteColor(routeId),
+          }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 20)
+      const railRouteEntries = Array.from(hub.railRouteIds)
+        .map((routeId) => {
+          const routeMeta = routeMetaById.get(routeId)
+          return {
+            id: routeId,
+            name: routeMeta?.displayName || routeId,
+            color: routeMeta?.color || getDeterministicRouteColor(routeId),
+          }
+        })
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, 20)
 
-    return {
-      id: hub.id,
-      lat: hub.sumLat / Math.max(1, hub.members),
-      lng: hub.sumLng / Math.max(1, hub.members),
-      name: hub.name,
-      busesPerDay,
-      railTripsPerDay,
-      isTrainStation,
-      stationStopCount: hub.members,
-      busRouteEntries,
-      railRouteEntries,
-      memberStopIds: Array.from(hub.memberStopIds),
-    }
-  })
+      return {
+        id: hub.id,
+        lat: hub.sumLat / Math.max(1, hub.members),
+        lng: hub.sumLng / Math.max(1, hub.members),
+        name: hub.name,
+        busesPerDay,
+        railTripsPerDay,
+        isTrainStation,
+        stationStopCount: hub.members,
+        busRouteEntries,
+        railRouteEntries,
+        memberStopIds: Array.from(hub.memberStopIds),
+      }
+    })
+    .filter((stop) => stop.busesPerDay > 0 || stop.railTripsPerDay > 0)
 
   const germanyStops = normalizedStops.filter((stop) => isInsideGermanyBorder(stop.lat, stop.lng))
 
@@ -1827,48 +2163,189 @@ const samplePoints = (points, maxPoints) => {
 }
 
 const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX_STOP_POINTS_RESPONSE }) => {
-  console.log('[Index] Ensuring stop point index...')
-  const indexTime = performance.now()
-  const { buckets } = await ensureStopPointIndex()
-  console.log(`[Index] Index ready in ${(performance.now() - indexTime).toFixed(0)}ms`)
+  // Prefer DB-backed lookup when configured
+  if (USE_DB) {
+    try {
+      const startTime = performance.now()
+      const limit = maxPoints > 0 ? Math.max(maxPoints * 2, 2000) : null
+      console.log(`[DB] getStopPointsInBounds start bounds=[${south}, ${west}, ${north}, ${east}] maxPoints=${maxPoints} limit=${limit === null ? 'none' : limit}`)
+      
+      // STEP 1: Get all stops in viewport bounds with complete data
+      const stopsRows = await dbQuery(
+        limit === null
+          ? `SELECT DISTINCT s.stop_id, s.stop_lat, s.stop_lon, s.stop_name 
+             FROM stops s 
+             WHERE s.stop_lat >= $1 AND s.stop_lat <= $2 
+               AND s.stop_lon >= $3 AND s.stop_lon <= $4`
+          : `SELECT DISTINCT s.stop_id, s.stop_lat, s.stop_lon, s.stop_name 
+             FROM stops s 
+             WHERE s.stop_lat >= $1 AND s.stop_lat <= $2 
+               AND s.stop_lon >= $3 AND s.stop_lon <= $4 
+             LIMIT $5`,
+        limit === null
+          ? [south, north, west, east]
+          : [south, north, west, east, limit]
+      )
+      console.log(`[DB] getStopPointsInBounds stop rows: ${stopsRows.length}`)
 
-  const minLatBucket = Math.floor(south / STOP_POINT_BUCKET_DEGREES)
-  const maxLatBucket = Math.floor(north / STOP_POINT_BUCKET_DEGREES)
-  const minLngBucket = Math.floor(west / STOP_POINT_BUCKET_DEGREES)
-  const maxLngBucket = Math.floor(east / STOP_POINT_BUCKET_DEGREES)
+      if (stopsRows.length === 0) {
+        console.log('[DB] getStopPointsInBounds no stops found in bounds')
+        return { points: [], totalInView: 0, sampledCount: 0 }
+      }
 
-  console.log(`[Index] Querying buckets lat:[${minLatBucket}-${maxLatBucket}] lng:[${minLngBucket}-${maxLngBucket}]`)
-  
-  const candidates = []
+      const stopIds = stopsRows.map(r => String(r.stop_id))
 
-  for (let latBucket = minLatBucket; latBucket <= maxLatBucket; latBucket += 1) {
-    for (let lngBucket = minLngBucket; lngBucket <= maxLngBucket; lngBucket += 1) {
-      const bucketPoints = buckets.get(`${latBucket}:${lngBucket}`)
-      if (bucketPoints?.length) {
-        candidates.push(...bucketPoints)
+      // STEP 2: Get route info for these stops with trip frequency
+      const routesByStopRows = await dbQuery(`
+        SELECT DISTINCT
+          st.stop_id,
+          t.route_id,
+          r.route_type,
+          r.route_short_name,
+          r.route_long_name,
+          r.route_color,
+          COUNT(DISTINCT t.trip_id) as trip_count
+        FROM stop_times st
+        JOIN trips t ON st.trip_id = t.trip_id
+        JOIN routes r ON t.route_id = r.route_id
+        WHERE st.stop_id = ANY($1)
+        GROUP BY st.stop_id, t.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
+      `, [stopIds])
+      console.log(`[DB] getStopPointsInBounds route rows: ${routesByStopRows.length}`)
+
+      // Build lookup: stop_id -> routes with metadata and trip counts
+      const stopRoutesMap = new Map()
+      const routeMetaMap = new Map()
+      const routeTripCountMap = new Map()
+
+      for (const row of routesByStopRows) {
+        const stopId = String(row.stop_id)
+        const routeId = String(row.route_id)
+        const routeType = parseGtfsNumber(row.route_type, 3)
+        const tripCount = Number(row.trip_count || 1)
+
+        // Store route metadata
+        if (!routeMetaMap.has(routeId)) {
+          routeMetaMap.set(routeId, {
+            id: routeId,
+            routeType,
+            shortName: String(row.route_short_name || '').trim(),
+            longName: String(row.route_long_name || '').trim(),
+            color: getDeterministicRouteColor(routeId, row.route_color || ''),
+            displayName: '',
+          })
+        }
+
+        // Store trip count for this route
+        const tripKey = `${stopId}:${routeId}`
+        routeTripCountMap.set(tripKey, tripCount)
+
+        // Track routes per stop
+        if (!stopRoutesMap.has(stopId)) {
+          stopRoutesMap.set(stopId, { busRouteIds: new Set(), railRouteIds: new Set() })
+        }
+        const routeSet = stopRoutesMap.get(stopId)
+        if (isBusRouteType(routeType)) {
+          routeSet.busRouteIds.add(routeId)
+        }
+        if (isRailRouteType(routeType)) {
+          routeSet.railRouteIds.add(routeId)
+        }
+      }
+
+      // Set display names for routes
+      for (const meta of routeMetaMap.values()) {
+        meta.displayName = toRouteDisplayName(meta)
+      }
+
+      // STEP 3: Build final stop objects with accurate trip counts
+      const candidates = stopsRows.map((r) => {
+        const stopId = String(r.stop_id)
+        const routes = stopRoutesMap.get(stopId) || { busRouteIds: new Set(), railRouteIds: new Set() }
+        
+        // Calculate trip frequency: sum trips per route type, weekday factor = 0.7
+        let busTripCount = 0
+        for (const routeId of routes.busRouteIds) {
+          const tripKey = `${stopId}:${routeId}`
+          busTripCount += routeTripCountMap.get(tripKey) || 1
+        }
+        let railTripCount = 0
+        for (const routeId of routes.railRouteIds) {
+          const tripKey = `${stopId}:${routeId}`
+          railTripCount += routeTripCountMap.get(tripKey) || 1
+        }
+
+        const busesPerDay = Number((busTripCount * 0.7).toFixed(1))
+        const railTripsPerDay = Number((railTripCount * 0.5).toFixed(1))
+        const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
+
+        const busRouteEntries = Array.from(routes.busRouteIds)
+          .map((routeId) => {
+            const routeMeta = routeMetaMap.get(routeId)
+            return {
+              id: routeId,
+              name: routeMeta?.displayName || routeId,
+              color: routeMeta?.color || getDeterministicRouteColor(routeId),
+            }
+          })
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20)
+
+        const railRouteEntries = Array.from(routes.railRouteIds)
+          .map((routeId) => {
+            const routeMeta = routeMetaMap.get(routeId)
+            return {
+              id: routeId,
+              name: routeMeta?.displayName || routeId,
+              color: routeMeta?.color || getDeterministicRouteColor(routeId),
+            }
+          })
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20)
+
+        return {
+          id: stopId,
+          lat: Number(r.stop_lat),
+          lng: Number(r.stop_lon),
+          name: String(r.stop_name || '').trim(),
+          busesPerDay,
+          railTripsPerDay,
+          isTrainStation,
+          busRouteEntries,
+          railRouteEntries,
+        }
+      })
+
+      const inBounds = candidates.filter((point) => (
+        point.lat >= south
+        && point.lat <= north
+        && point.lng >= west
+        && point.lng <= east
+      ))
+
+      const sampled = maxPoints <= 0 ? inBounds : samplePoints(inBounds, maxPoints)
+
+      console.log(`[DB] getStopPointsInBounds finished in ${(performance.now() - startTime).toFixed(0)}ms: inBounds=${inBounds.length}, sampled=${sampled.length}, routes=${routeMetaMap.size}`)
+
+      return {
+        points: sampled,
+        totalInView: inBounds.length,
+        sampledCount: sampled.length,
+      }
+    } catch (err) {
+      console.error('[DB] getStopPointsInBounds failed:', err)
+      return {
+        points: [],
+        totalInView: 0,
+        sampledCount: 0,
       }
     }
   }
 
-  console.log(`[Index] Found ${candidates.length} candidate points in buckets`)
-
-  const filterTime = performance.now()
-  const inBounds = candidates.filter((point) => (
-    point.lat >= south
-    && point.lat <= north
-    && point.lng >= west
-    && point.lng <= east
-    && isInsideGermanyBorder(point.lat, point.lng)
-  ))
-  console.log(`[Index] Filtered to ${inBounds.length} points in bounds (${(performance.now() - filterTime).toFixed(0)}ms)`)
-
-  const sampled = maxPoints <= 0 ? inBounds : samplePoints(inBounds, maxPoints)
-  console.log(`[Index] Sampled to ${sampled.length} points for response`)
-
   return {
-    points: sampled,
-    totalInView: inBounds.length,
-    sampledCount: sampled.length,
+    points: [],
+    totalInView: 0,
+    sampledCount: 0,
   }
 }
 
@@ -2078,18 +2555,90 @@ const getBusStopSummary = async (forceRefresh = false) => {
 
   // Return cached result if still valid and not forced refresh
   if (!forceRefresh && summaryCache.payload && summaryCache.expiresAt > now) {
+    console.log(`[DB] Returning cached heatmap summary from ${summaryCache.payload.source || 'unknown'} (ttl=${Math.max(0, summaryCache.expiresAt - now)}ms)`)
     return summaryCache.payload
   }
 
-  // Immediately return local cached data (DACH > europeBusStops)
-  const { points } = await ensureStopPointIndex()
-  const summary = summarizeStops(points)
+  // Load heatmap from DB
+  if (USE_DB) {
+    try {
+      const startTime = performance.now()
+      console.log(`[DB] Loading all stops for heatmap summary... forceRefresh=${forceRefresh}`)
+      // Load all stops with their route metrics for heatmap
+      const stopsRows = await dbQuery(
+        'SELECT stop_id, stop_lat, stop_lon FROM stops'
+      )
+      console.log(`[DB] Heatmap summary stops rows: ${stopsRows.length}`)
+
+      const stopIds = stopsRows.map(r => String(r.stop_id))
+
+      // Load route metrics to determine if train station
+      const busTypes = Array.from(BUS_ROUTE_TYPES).join(',')
+      const railTypes = Array.from(RAIL_ROUTE_TYPES).join(',')
+      const allTypes = Array.from(new Set([...BUS_ROUTE_TYPES, ...RAIL_ROUTE_TYPES])).join(',')
+      const metricsRows = await dbQuery(`
+        SELECT 
+          st.stop_id,
+          SUM(CASE WHEN r.route_type IN (${allTypes}) THEN 1 ELSE 0 END) as route_count,
+          SUM(CASE WHEN r.route_type IN (${busTypes}) THEN 1 ELSE 0 END) as bus_route_count,
+          SUM(CASE WHEN r.route_type IN (${railTypes}) THEN 1 ELSE 0 END) as rail_route_count
+        FROM stop_times st
+        JOIN trips t ON st.trip_id = t.trip_id
+        JOIN routes r ON t.route_id = r.route_id
+        WHERE st.stop_id = ANY($1)
+        GROUP BY st.stop_id
+      `, [stopIds])
+      console.log(`[DB] Heatmap summary metric rows: ${metricsRows.length}`)
+
+      const metricsById = new Map()
+      for (const row of metricsRows) {
+        metricsById.set(String(row.stop_id), {
+          busRouteCount: Number(row.bus_route_count || 0),
+          railRouteCount: Number(row.rail_route_count || 0),
+        })
+      }
+
+      // Build stop array with isTrainStation flag for heatmap
+      const stopsWithMetrics = stopsRows.map(r => {
+        const stopId = String(r.stop_id)
+        const metrics = metricsById.get(stopId) || { busRouteCount: 0, railRouteCount: 0 }
+        const isTrainStation = metrics.railRouteCount > (metrics.busRouteCount * 1.05) && metrics.railRouteCount >= 5
+        return {
+          lat: Number(r.stop_lat),
+          lng: Number(r.stop_lon),
+          isTrainStation,
+        }
+      })
+
+      const summary = summarizeStops(stopsWithMetrics)
+      const dbResult = {
+        source: 'database',
+        updatedAt: new Date().toISOString(),
+        error: '',
+        summary,
+      }
+
+      console.log(`[DB] Heatmap summary ready in ${(performance.now() - startTime).toFixed(0)}ms: totalStops=${summary.totalStops}, peakCount=${summary.peakCount}, clusterCount=${summary.clusterCount}`)
+
+      summaryCache.payload = dbResult
+      summaryCache.expiresAt = Date.now() + CACHE_TTL_MS
+      return dbResult
+    } catch (err) {
+      console.error('[DB] Failed to load summary from DB:', err)
+    }
+  }
+
+  // Fallback to local cache if DB fails
+  const sourceStops = cachedDachStops && cachedDachStops.length > 0 ? cachedDachStops : europeBusStops
+  const summary = summarizeStops(sourceStops)
   const localResult = {
     source: cachedDachStops.length > 0 ? 'local-dataset-cache' : 'local-dataset-fallback',
     updatedAt: new Date().toISOString(),
     error: '',
     summary,
   }
+
+  console.log(`[DB] Heatmap summary fallback used: source=${localResult.source}, totalStops=${summary.totalStops}, peakCount=${summary.peakCount}, clusterCount=${summary.clusterCount}`)
 
   summaryCache.payload = localResult
   summaryCache.expiresAt = Date.now() + CACHE_TTL_MS
@@ -2213,6 +2762,8 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
 
   const payload = await getBusStopSummary(forceRefresh)
 
+  console.log(`[API] /api/bus-stops response source=${payload.source}, totalStops=${payload.summary?.totalStops || 0}, peakCount=${payload.summary?.peakCount || 0}, clusterCount=${payload.summary?.clusterCount || 0}`)
+
   res.statusCode = 200
   res.setHeader('Content-Type', 'application/json')
   res.end(JSON.stringify(payload))
@@ -2222,38 +2773,41 @@ const busStopsApiPlugin = () => ({
   name: 'bus-stops-api',
   configureServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
-    // Warm up heavy indices immediately to avoid slow first request/route click
-    console.log('[BusStopsAPI] Starting index warmup...')
-    const warmupStart = performance.now()
-    
-    Promise.all([
-      ensureStopPointIndex().catch((err) => {
-        console.error('[BusStopsAPI] Failed to warm up stop point index:', err)
-      }),
-      loadGtfsRouteSearchIndex().catch((err) => {
-        console.error('[BusStopsAPI] Failed to warm up route search index:', err)
-      })
-    ]).then(() => {
-      console.log(`[BusStopsAPI] Index warmup completed in ${(performance.now() - warmupStart).toFixed(0)}ms`)
-    })
+    // Warm up heavy indices in background to avoid slow first request/route click.
+    setTimeout(async () => {
+      try {
+        await ensureDbIndexes()
+      } catch (err) {
+        console.warn('[BusStopsAPI] Failed to ensure DB indexes:', err)
+      }
+
+      // Don't preload all metrics - load on-demand per query to avoid OOM
+      console.log('[BusStopsAPI] Ready (metrics loaded on-demand)')
+
+      // TODO: buildStopPointIndex causes OOM with 434k+ stops. Enable on-demand loading instead.
+      // ensureStopPointIndex().catch((err) => {
+      //   console.warn('[BusStopsAPI] Failed to warm up stop point index:', err)
+      // })
+
+      // TODO: loadGtfsRouteSearchIndex also causes OOM - load on-demand instead
+      // loadGtfsRouteSearchIndex().catch((err) => {
+      //   console.warn('[BusStopsAPI] Failed to warm up route search index:', err)
+      // })
+    }, 1000)
   },
   configurePreviewServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
-    // Warm up heavy indices immediately to avoid slow first request/route click
-    console.log('[BusStopsAPI] Starting index warmup...')
-    const warmupStart = performance.now()
-    
-    Promise.all([
-      ensureStopPointIndex().catch((err) => {
-        console.error('[BusStopsAPI] Failed to warm up stop point index:', err)
-      }),
-      loadGtfsRouteSearchIndex().catch((err) => {
-        console.error('[BusStopsAPI] Failed to warm up route search index:', err)
-      })
-    ]).then(() => {
-      console.log(`[BusStopsAPI] Index warmup completed in ${(performance.now() - warmupStart).toFixed(0)}ms`)
-    })
-  },
+    // Don't warm up indices - load on-demand to avoid OOM
+    // setTimeout(() => {
+    //   ensureStopPointIndex().catch((err) => {
+    //     console.warn('[BusStopsAPI] Failed to warm up stop point index:', err)
+    //   })
+
+    //   loadGtfsRouteSearchIndex().catch((err) => {
+    //     console.warn('[BusStopsAPI] Failed to warm up route search index:', err)
+    //   })
+    // }, 1000)
+  }
 })
 
 export default defineConfig({

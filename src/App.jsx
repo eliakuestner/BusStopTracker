@@ -821,14 +821,25 @@ const App = () => {
 
     beginLoadingTask('Heatmap wird geladen...', 18);
     setConnectionStatus('LOADING');
+    console.info('[App] Heatmap load started', { requestId });
 
     try {
+      const startTime = performance.now();
       const result = await fetchDachBusStops();
       if (activeRequestId.current !== requestId) {
+        console.info('[App] Heatmap load ignored because a newer request exists', { requestId });
         finishLoadingTask(60);
         return;
       }
 
+      console.info('[App] Heatmap load finished', {
+        requestId,
+        elapsedMs: Math.round(performance.now() - startTime),
+        source: result.source,
+        totalStops: result.summary?.totalStops || 0,
+        peakCount: result.summary?.peakCount || 0,
+        clusterCount: result.summary?.clusterCount || 0,
+      });
       setHeatSummary(result.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
       setDataSource(result.source);
       setSourceError(result.error || '');
@@ -861,7 +872,12 @@ const App = () => {
         maxPoints: 0,
       });
       const fetchTime = performance.now() - startTime;
-      console.log(`[App] Stop dots fetched in ${fetchTime.toFixed(0)}ms: ${result.points?.length || 0} points`);
+      console.log('[App] Stop dots fetched', {
+        elapsedMs: Math.round(fetchTime),
+        returnedPoints: result.points?.length || 0,
+        totalInView: result.totalInView || 0,
+        sampledCount: result.sampledCount || 0,
+      });
 
       setAllStopDots(result.points || []);
       const maxBuses = (result.points || []).reduce(
@@ -870,7 +886,10 @@ const App = () => {
       );
       setMaxBusesPerDay(Math.max(1, maxBuses));
       allStopDotsLoadedRef.current = true;
-      console.log('[App] Stop dots loaded successfully');
+      console.log('[App] Stop dots loaded successfully', {
+        loadedPoints: result.points?.length || 0,
+        maxBusesPerDay: Math.max(1, maxBuses),
+      });
       finishLoadingTask(100);
     } catch (error) {
       console.error('[App] Failed to load all stop dots:', error);
@@ -947,6 +966,16 @@ const App = () => {
       }
 
       return true;
+    });
+
+    console.info('[App] Stop-dot viewport load', {
+      zoom: map.getZoom(),
+      totalLoaded: allStopDots.length,
+      bucketCandidates: candidates.length,
+      visibleDots: visibleDots.length,
+      maxPoints,
+      groupScale,
+      fade: Number(fade.toFixed(2)),
     });
 
     let groupedDots = visibleDots;
@@ -1035,6 +1064,12 @@ const App = () => {
           .sort((a, b) => a.name.localeCompare(b.name))
           .slice(0, 20),
       }));
+
+      console.info('[App] Stop-dot grouping applied', {
+        groupedDots: groupedDots.length,
+        originalVisibleDots: visibleDots.length,
+        clusterGroups: groups.size,
+      });
     }
 
     // Sample only when the viewport is still too large for a full render.
@@ -1048,6 +1083,12 @@ const App = () => {
           return result;
         })()
       : groupedDots;
+
+    console.info('[App] Stop-dot render sample', {
+      groupedDots: groupedDots.length,
+      sampledDots: sampled.length,
+      maxPoints,
+    });
 
     stopDotsLayerRef.current.clearLayers();
     selectedStopMarkerRef.current = null;
