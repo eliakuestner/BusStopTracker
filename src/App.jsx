@@ -1,12 +1,13 @@
-﻿import React, { useCallback, useEffect, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { BusFront, Activity, Info } from 'lucide-react';
 import {
   fetchBusStopDots,
   fetchDachBusStops,
+  fetchActiveConnectionsHeatmap,
+  fetchPopulationHeatmap,
   fetchRouteGeometry,
-  testDataApiConnection,
 } from './api/busStopsApi';
 
 const CONFIG = {
@@ -20,8 +21,20 @@ const BUCKET_DEGREES = 0.1;
 const HEATMAP_VIEW_PADDING = 0.12;
 const STOP_DOT_BUCKET_DEGREES = 0.05;
 const EARTH_RADIUS_METERS = 6378137;
+const ACTIVE_CONNECTION_WINDOW_MINUTES = 60;
+const STOP_DOTS_MIN_ZOOM = 9;
 const STOP_DOTS_FADE_START_ZOOM = 8;
 const STOP_DOTS_FADE_FULL_ZOOM = 10;
+const BUS_HEATMAP_CACHE_KEY = 'bus-stop-heatmap-summary:v2';
+const WEEKDAY_OPTIONS = [
+  { value: 0, label: 'Sonntag' },
+  { value: 1, label: 'Montag' },
+  { value: 2, label: 'Dienstag' },
+  { value: 3, label: 'Mittwoch' },
+  { value: 4, label: 'Donnerstag' },
+  { value: 5, label: 'Freitag' },
+  { value: 6, label: 'Samstag' },
+];
 
 const getStopDotsFade = (zoom) => clamp(
   (zoom - STOP_DOTS_FADE_START_ZOOM) / (STOP_DOTS_FADE_FULL_ZOOM - STOP_DOTS_FADE_START_ZOOM),
@@ -141,6 +154,150 @@ const getHeatIntensityLabel = (ratio) => {
   return 'Low';
 };
 
+const getHeatmapCellKey = (cell) => {
+  const projected = projectToWebMercator(cell.lat, cell.lng);
+  const xIndex = Math.round(projected.x / SQUARE_SIZE_METERS);
+  const yIndex = Math.round(projected.y / SQUARE_SIZE_METERS);
+  return `${xIndex}:${yIndex}`;
+};
+
+const getCombinedHeatColor = ({ busRatio, populationRatio }) => {
+  const safeBusRatio = clamp(Number(busRatio || 0), 0, 1);
+  const safePopulationRatio = clamp(Number(populationRatio || 0), 0, 1);
+  const hue = 188 - (safeBusRatio * 132);
+  const saturation = 90 - (safePopulationRatio * 12);
+  const lightness = 20 + (safePopulationRatio * 56);
+  return `hsl(${hue.toFixed(1)} ${saturation.toFixed(1)}% ${lightness.toFixed(1)}%)`;
+};
+
+const getActiveConnectionsHeatColor = (ratio) => {
+  const safeRatio = clamp(Number(ratio || 0), 0, 1);
+  const hue = 228 - (safeRatio * 170);
+  const saturation = 88;
+  const lightness = 18 + (safeRatio * 58);
+  return `hsl(${hue.toFixed(1)} ${saturation}% ${lightness.toFixed(1)}%)`;
+};
+
+const readCachedBusHeatSummary = () => {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return null;
+  }
+
+  try {
+    const raw = window.localStorage.getItem(BUS_HEATMAP_CACHE_KEY);
+    if (!raw) {
+      return null;
+    }
+
+    const parsed = JSON.parse(raw);
+    const summary = parsed?.summary;
+    if (!summary || !Array.isArray(summary.points)) {
+      return null;
+    }
+
+    return {
+      source: String(parsed.source || 'bus-heatmap-cache'),
+      updatedAt: String(parsed.updatedAt || ''),
+      summary: {
+        points: summary.points,
+        peakCount: Number(summary.peakCount || 0),
+        totalStops: Number(summary.totalStops || 0),
+        clusterCount: Number(summary.clusterCount || 0),
+      },
+    };
+  } catch {
+    return null;
+  }
+};
+
+const writeCachedBusHeatSummary = (payload) => {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+
+  try {
+    const summary = payload?.summary;
+    if (!summary || !Array.isArray(summary.points)) {
+      return;
+    }
+
+    window.localStorage.setItem(BUS_HEATMAP_CACHE_KEY, JSON.stringify({
+      source: String(payload.source || 'bus-heatmap-cache'),
+      updatedAt: String(payload.updatedAt || new Date().toISOString()),
+      summary: {
+        points: summary.points,
+        peakCount: Number(summary.peakCount || 0),
+        totalStops: Number(summary.totalStops || 0),
+        clusterCount: Number(summary.clusterCount || 0),
+      },
+    }));
+  } catch {
+    // Ignore quota / serialization failures.
+  }
+};
+
+const buildCombinedHeatSummary = (busSummary, populationSummary) => {
+  const busPeak = Math.max(Number(busSummary?.peakCount || 0), 1);
+  const populationPeak = Math.max(Number(populationSummary?.peakCount || 0), 1);
+  const cellsByKey = new Map();
+
+  const upsertCell = (point, source) => {
+    const key = getHeatmapCellKey(point);
+    if (!cellsByKey.has(key)) {
+      cellsByKey.set(key, {
+        key,
+        lat: Number(point.lat),
+        lng: Number(point.lng),
+        northWestLat: Number(point.northWestLat),
+        northWestLng: Number(point.northWestLng),
+        southEastLat: Number(point.southEastLat),
+        southEastLng: Number(point.southEastLng),
+        busCount: 0,
+        populationCount: 0,
+      });
+    }
+
+    const cell = cellsByKey.get(key);
+    const pointCount = Number(point.count || 0);
+
+    if (source === 'bus') {
+      cell.busCount += pointCount;
+    } else {
+      cell.populationCount += pointCount;
+    }
+  };
+
+  (Array.isArray(busSummary?.points) ? busSummary.points : []).forEach((point) => upsertCell(point, 'bus'));
+  (Array.isArray(populationSummary?.points) ? populationSummary.points : []).forEach((point) => upsertCell(point, 'population'));
+
+  const points = Array.from(cellsByKey.values()).map((cell) => {
+    const busRatio = clamp(Math.log(cell.busCount + 1) / Math.log(busPeak + 1), 0, 1);
+    const populationRatio = clamp(Math.log(cell.populationCount + 1) / Math.log(populationPeak + 1), 0, 1);
+    const combinedIntensity = (busRatio + populationRatio) / 2;
+
+    return {
+      ...cell,
+      busRatio,
+      populationRatio,
+      combinedIntensity,
+      count: combinedIntensity,
+    };
+  });
+
+  const peakCount = points.reduce((peak, point) => Math.max(peak, point.combinedIntensity), 0);
+  const totalStops = Number(busSummary?.totalStops || 0) + Number(populationSummary?.totalStops || 0);
+  const clusterCount = points.length;
+  const overlapCount = points.filter((point) => point.busCount > 0 && point.populationCount > 0).length;
+
+  return {
+    points,
+    peakCount,
+    totalStops,
+    clusterCount,
+    overlapCount,
+  };
+};
+
 const getHeatGroupKey = (lat, lng, zoom) => {
   const groupScale = getHeatmapGroupScale(zoom);
   const projected = projectToWebMercator(lat, lng);
@@ -151,21 +308,154 @@ const getHeatGroupKey = (lat, lng, zoom) => {
   return `${groupX}:${groupY}`;
 };
 
-const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops }) => {
+const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops, activeLayer, activeConnectionsContext = {} }) => {
   const ratio = peakCount > 0 ? clamp(Math.log(group.averageCount + 1) / Math.log(peakCount + 1), 0, 1) : 0;
   const squareColor = getSquareColor(ratio);
   const squareKm2 = (group.cellCount * ((SQUARE_SIZE_METERS * SQUARE_SIZE_METERS) / 1_000_000)).toFixed(1);
+
+  if (activeLayer === 'active-connections') {
+    const timeEnabled = Boolean(activeConnectionsContext.enabled);
+    const weekdayLabel = String(activeConnectionsContext.weekdayLabel || 'ausgewählter Tag');
+    const timeLabel = String(activeConnectionsContext.timeLabel || 'ausgewählte Uhrzeit');
+    const windowMinutes = Number(activeConnectionsContext.windowMinutes || ACTIVE_CONNECTION_WINDOW_MINUTES);
+    const subtitle = timeEnabled
+      ? `${weekdayLabel} um ${timeLabel}, nächste ${windowMinutes} Minuten`
+      : 'Zeitfilter aus; alle Fahrplandaten werden angezeigt.';
+
+    return `
+      <div style="min-width:260px;max-width:360px">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px">
+          <div>
+            <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Aktive Verbindungen</div>
+            <div style="font-size:12px;color:#475569;margin-top:2px">${subtitle}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;font-size:12px;color:#0f172a;font-weight:700">
+            <span style="display:inline-block;width:10px;height:10px;border-radius:9999px;background:${getActiveConnectionsHeatColor(ratio)};border:1px solid rgba(15,23,42,0.25)"></span>
+            <span>${getHeatIntensityLabel(ratio)}</span>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:8px">
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Verfügbare Verbindungen</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(Number(group.sumCount || 0))}</div>
+          </div>
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Durchschnitt pro Zelle</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${Number(group.averageCount || 0).toFixed(1)}</div>
+          </div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Feldgröße</span>
+            <strong>${squareKm2} km²</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Heatmap-Zellen in Gruppe</span>
+            <strong>${NUMBER_FORMAT.format(group.cellCount)}</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
+            <span>Maximale Verfügbarkeit</span>
+            <strong>${NUMBER_FORMAT.format(peakCount)}</strong>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (activeLayer === 'combined') {
+    const busIntensity = Number(group.busRatio || 0);
+    const populationIntensity = Number(group.populationRatio || 0);
+    const balanceIndex = 1 - Math.abs(busIntensity - populationIntensity);
+
+    return `
+      <div style="min-width:260px;max-width:360px">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px">
+          <div>
+            <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Bivariate Heatmap-Zelle</div>
+            <div style="font-size:12px;color:#475569;margin-top:2px">Farbton = Haltestellendichte, Helligkeit = Bevölkerungsdichte</div>
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;font-size:12px;color:#0f172a;font-weight:700">
+            <span style="display:inline-block;width:10px;height:10px;border-radius:9999px;background:${getCombinedHeatColor({ busRatio: busIntensity, populationRatio: populationIntensity })};border:1px solid rgba(15,23,42,0.25)"></span>
+            <span>${getHeatIntensityLabel(ratio)}</span>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:8px">
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Haltestellendichte</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${(busIntensity * 100).toFixed(0)}%</div>
+          </div>
+          <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Bevölkerungsdichte</div>
+            <div style="font-size:18px;font-weight:800;color:#0f172a">${(populationIntensity * 100).toFixed(0)}%</div>
+          </div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Composite balance</span>
+            <strong>${(balanceIndex * 100).toFixed(0)}%</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Shared cells</span>
+            <strong>${group.busCount > 0 && group.populationCount > 0 ? 'Yes' : 'No'}</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
+            <span>Cell size</span>
+            <strong>${squareKm2} km²</strong>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Inhalte für die Bevölkerungsansicht
+  if (activeLayer === 'population') {
+    const populationDensity = group.averageCount || 0;
+    const totalPopulation = Number(group.sumCount || 0).toFixed(0);
+    const populationPerKm2 = (populationDensity / ((SQUARE_SIZE_METERS * SQUARE_SIZE_METERS) / 1_000_000)).toFixed(0);
+
+    return `
+      <div style="min-width:250px;max-width:340px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px">
+          <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Bevölkerungszelle</div>
+          <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#0f172a;font-weight:700">
+            <span style="display:inline-block;width:10px;height:10px;border-radius:9999px;background:${squareColor};border:1px solid rgba(15,23,42,0.25)"></span>
+            <span>${getHeatIntensityLabel(ratio)}</span>
+          </div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white;margin-bottom:8px">
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Gesamtbevölkerung</div>
+          <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(totalPopulation)}</div>
+        </div>
+        <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Zellgröße</span>
+            <strong>${squareKm2} km²</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
+            <span>Bevölkerungsdichte</span>
+            <strong>${populationPerKm2} Personen/km²</strong>
+          </div>
+          <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
+            <span>Durchschnitt pro Rasterzelle</span>
+            <strong>${populationDensity.toFixed(1)}</strong>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Inhalte für die Haltestellenansicht
   const visibleBusCount = showBusStops ? Number(group.busCount || 0) : 0;
   const visibleTrainCount = showTrainStops ? Number(group.trainCount || 0) : 0;
   const visibleStopCount = visibleBusCount + visibleTrainCount;
   const showBothCounts = showBusStops && showTrainStops;
-  const singleVisibleLabel = showBusStops ? 'Bus stops' : 'Train stops';
+  const singleVisibleLabel = showBusStops ? 'Bushaltestellen' : 'Bahnhöfe';
   const singleVisibleCount = showBusStops ? visibleBusCount : visibleTrainCount;
 
   return `
     <div style="min-width:250px;max-width:340px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px">
-        <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Heatmap square</div>
+        <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:#64748b;font-weight:700">Heatmap-Feld</div>
         <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#0f172a;font-weight:700">
           <span style="display:inline-block;width:10px;height:10px;border-radius:9999px;background:${squareColor};border:1px solid rgba(15,23,42,0.25)"></span>
           <span>${getHeatIntensityLabel(ratio)}</span>
@@ -174,11 +464,11 @@ const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops }) 
       ${showBothCounts ? `
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:8px">
           <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Bus stops</div>
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Bushaltestellen</div>
             <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(visibleBusCount)}</div>
           </div>
           <div style="border:1px solid #e2e8f0;border-radius:14px;padding:10px;background:white">
-            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Train stops</div>
+            <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b">Bahnhöfe</div>
             <div style="font-size:18px;font-weight:800;color:#0f172a">${NUMBER_FORMAT.format(visibleTrainCount)}</div>
           </div>
         </div>
@@ -190,15 +480,15 @@ const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops }) 
       `}
       <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
         <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
-          <span>Square size</span>
+          <span>Feldgröße</span>
           <strong>${squareKm2} km²</strong>
         </div>
         <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:6px;font-size:12px;color:#334155">
-          <span>Visible stops</span>
+          <span>Sichtbare Haltestellen</span>
           <strong>${NUMBER_FORMAT.format(visibleStopCount)}</strong>
         </div>
         <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
-          <span>Average density / base square</span>
+          <span>Durchschnittsdichte / Basisfeld</span>
           <strong>${group.averageCount.toFixed(1)}</strong>
         </div>
       </div>
@@ -208,10 +498,9 @@ const buildHeatPopupHtml = ({ group, peakCount, showBusStops, showTrainStops }) 
 
 const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, isGrouped }) => {
   const railTripsPerDay = Number(dot.railTripsPerDay || 0).toFixed(1);
-  const stationStopCount = Number(dot.stationStopCount || groupCount || 1);
   const avgServiceLabel = dot.isTrainStation
-    ? `${railTripsPerDay} trains / day`
-    : `${busesPerDay} buses / day`;
+    ? `${railTripsPerDay} Züge / Tag`
+    : `${busesPerDay} Busse / Tag`;
   const busRouteEntries = Array.isArray(dot.busRouteEntries) ? dot.busRouteEntries : [];
   const railRouteEntries = Array.isArray(dot.railRouteEntries) ? dot.railRouteEntries : [];
   let routeEntries = dot.isTrainStation ? railRouteEntries : busRouteEntries;
@@ -236,12 +525,12 @@ const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, i
   const routeMarkup = routeEntries.length
     ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${routeEntries.slice(0, 20).map((routeEntry) => {
       const routeId = escapeHtml(routeEntry.id || '');
-      const routeName = escapeHtml(routeEntry.name || routeEntry.id || 'Route');
+      const routeName = escapeHtml(routeEntry.name || routeEntry.id || 'Linie');
       const routeColor = escapeHtml(routeEntry.color || '#16a34a');
       return `<button type="button" class="route-popup-link" data-route-id="${routeId}" data-route-name="${routeName}" data-route-color="${routeColor}" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border-radius:9999px;background:#f1f5f9;border:1px solid #cbd5e1;font-size:11px;font-weight:700;color:#0f172a;cursor:pointer"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:${routeColor};border:1px solid rgba(15,23,42,0.2)"></span>${routeName}</button>`;
     }).join('')}</div>`
-    : '<div style="margin-top:8px;font-size:12px;color:#64748b">No route list available for this stop.</div>';
-  const title = escapeHtml(dot.name || (isGrouped ? `${NUMBER_FORMAT.format(groupCount)} grouped stops` : 'Stop'));
+    : '<div style="margin-top:8px;font-size:12px;color:#64748b">Für diesen Halt ist keine Linienliste verfügbar.</div>';
+  const title = escapeHtml(dot.name || (isGrouped ? `${NUMBER_FORMAT.format(groupCount)} zusammengefasste Haltepunkte` : 'Halt'));
   return `
     <div style="min-width:260px;max-width:340px">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px">
@@ -252,20 +541,16 @@ const buildStopPopupHtml = ({ dot, groupCount, busesPerDay, selectedTypeLabel, i
       </div>
       <div style="border:1px solid #e2e8f0;border-radius:14px;padding:12px;background:linear-gradient(180deg,#ffffff,#f8fafc)">
         <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:8px;font-size:12px;color:#334155">
-          <span>Average service</span>
+          <span>Durchschnittsangebot</span>
           <strong>${avgServiceLabel}</strong>
         </div>
         <div style="display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#334155">
-          <span>Station type</span>
+          <span>Haltestellentyp</span>
           <strong>${selectedTypeLabel}</strong>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:12px;margin-top:8px;font-size:12px;color:#334155">
-          <span>Platforms / sub-stops</span>
-          <strong>${NUMBER_FORMAT.format(Math.max(1, stationStopCount))}</strong>
         </div>
       </div>
       <div style="margin-top:10px">
-        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b;font-weight:700">Routes through this station</div>
+        <div style="font-size:10px;text-transform:uppercase;letter-spacing:0.12em;color:#64748b;font-weight:700">Linien an diesem Halt</div>
         ${routeMarkup}
       </div>
     </div>
@@ -281,20 +566,23 @@ const escapeHtml = (value) => String(value || '')
 
 const App = () => {
   const [heatSummary, setHeatSummary] = useState({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+  const [populationHeatSummary, setPopulationHeatSummary] = useState({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+  const [combinedHeatSummary, setCombinedHeatSummary] = useState({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0, overlapCount: 0 });
+  const [activeConnectionsHeatSummary, setActiveConnectionsHeatSummary] = useState({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+  const [activeHeatmapLayer, setActiveHeatmapLayer] = useState('bus-stops'); // 'bus-stops', 'population', 'combined', or 'active-connections'
   const [connectionStatus, setConnectionStatus] = useState('IDLE');
-  const [dataSource, setDataSource] = useState('local-fallback');
-  const [sourceError, setSourceError] = useState('');
-  const [keyTestMessage, setKeyTestMessage] = useState('');
-  const [isTestingKey, setIsTestingKey] = useState(false);
   const [showHeatmap, setShowHeatmap] = useState(true);
   const [heatmapOpacity, setHeatmapOpacity] = useState(0.65);
+  const [timeFilterEnabled, setTimeFilterEnabled] = useState(true);
+  const [activeConnectionsWeekday, setActiveConnectionsWeekday] = useState(new Date().getDay());
+  const [activeConnectionsTime, setActiveConnectionsTime] = useState('08:00');
   const [showBusStops, setShowBusStops] = useState(true);
   const [showTrainStops, setShowTrainStops] = useState(true);
-  const [stopDotsMeta, setStopDotsMeta] = useState({ totalInView: 0, sampledCount: 0 });
   const [allStopDots, setAllStopDots] = useState([]);
   const [maxBusesPerDay, setMaxBusesPerDay] = useState(1);
   const [loadingState, setLoadingState] = useState({ active: false, progress: 0, message: '' });
   const [routeLoadingState, setRouteLoadingState] = useState({ active: false, message: '' });
+  const [timeDataLoading, setTimeDataLoading] = useState(false);
 
   const mapContainer = useRef(null);
   const mapInstance = useRef(null);
@@ -303,11 +591,12 @@ const App = () => {
   const stopDotsPaneRef = useRef(null);
   const hasAutoLoaded = useRef(false);
   const activeRequestId = useRef(0);
+  const activeConnectionsRequestId = useRef(0);
   const drawSquaresRef = useRef(() => {});
   const drawRafRef = useRef(null);
+  const stopDotsCacheRef = useRef(new Map());
   const pointsByBucketRef = useRef(new Map());
   const stopDotsByBucketRef = useRef(new Map());
-  const stopDotsRequestId = useRef(0);
   const allStopDotsLoadedRef = useRef(false);
   const selectedHeatGroupKeyRef = useRef('');
   const selectedStopIdRef = useRef('');
@@ -315,11 +604,20 @@ const App = () => {
   const lastStopMarkerClickAtRef = useRef(0);
   const loadingTaskCountRef = useRef(0);
   const loadingHideTimerRef = useRef(null);
+  const timeRefreshTimerRef = useRef(null);
   const activeRouteRequestIdRef = useRef(0);
   const prefetchedRouteIdsRef = useRef(new Set());
   const showBusStopsRef = useRef(true);
   const showTrainStopsRef = useRef(true);
+  const showHeatmapRef = useRef(showHeatmap);
+  const timeFilterEnabledRef = useRef(timeFilterEnabled);
+  const activeHeatmapLayerRef = useRef(activeHeatmapLayer);
   const heatSummaryRef = useRef(heatSummary);
+  const populationHeatSummaryRef = useRef(populationHeatSummary);
+  const combinedHeatSummaryRef = useRef(combinedHeatSummary);
+  const activeConnectionsHeatSummaryRef = useRef(activeConnectionsHeatSummary);
+  const activeConnectionsWeekdayRef = useRef(activeConnectionsWeekday);
+  const activeConnectionsTimeRef = useRef(activeConnectionsTime);
   const activeRouteLineRef = useRef(null);
 
   const beginLoadingTask = useCallback((message, progress) => {
@@ -476,6 +774,39 @@ const App = () => {
   }, [heatSummary]);
 
   useEffect(() => {
+    populationHeatSummaryRef.current = populationHeatSummary;
+  }, [populationHeatSummary]);
+
+  useEffect(() => {
+    combinedHeatSummaryRef.current = combinedHeatSummary;
+  }, [combinedHeatSummary]);
+
+  useEffect(() => {
+    activeConnectionsHeatSummaryRef.current = activeConnectionsHeatSummary;
+  }, [activeConnectionsHeatSummary]);
+
+  useEffect(() => {
+    activeConnectionsWeekdayRef.current = activeConnectionsWeekday;
+    activeConnectionsTimeRef.current = activeConnectionsTime;
+  }, [activeConnectionsWeekday, activeConnectionsTime]);
+
+  useEffect(() => {
+    setCombinedHeatSummary(buildCombinedHeatSummary(heatSummary, populationHeatSummary));
+  }, [heatSummary, populationHeatSummary]);
+
+  useEffect(() => {
+    activeHeatmapLayerRef.current = activeHeatmapLayer;
+  }, [activeHeatmapLayer]);
+
+  useEffect(() => {
+    showHeatmapRef.current = showHeatmap;
+  }, [showHeatmap]);
+
+  useEffect(() => {
+    timeFilterEnabledRef.current = timeFilterEnabled;
+  }, [timeFilterEnabled]);
+
+  useEffect(() => {
     showBusStopsRef.current = showBusStops;
   }, [showBusStops]);
 
@@ -529,11 +860,24 @@ const App = () => {
 
   const handleHeatmapSquareClick = useCallback((event) => {
     const map = mapInstance.current;
-    const currentHeatSummary = heatSummaryRef.current;
+    const currentHeatSummary = activeHeatmapLayerRef.current === 'population'
+      ? populationHeatSummaryRef.current
+      : activeHeatmapLayerRef.current === 'combined'
+        ? combinedHeatSummaryRef.current
+        : activeHeatmapLayerRef.current === 'active-connections'
+          ? activeConnectionsHeatSummaryRef.current
+          : heatSummaryRef.current;
     const currentShowBusStops = showBusStopsRef.current;
     const currentShowTrainStops = showTrainStopsRef.current;
+    const currentShowHeatmap = showHeatmapRef.current;
+    const currentActiveLayer = activeHeatmapLayerRef.current;
 
     if (!map) {
+      return;
+    }
+
+    if (!currentShowHeatmap) {
+      map.closePopup();
       return;
     }
 
@@ -569,8 +913,11 @@ const App = () => {
 
     const groupCells = currentHeatSummary.points.filter((point) => getHeatGroupKey(point.lat, point.lng, zoom) === groupKey);
     const groupCount = groupCells.length || 1;
+    const sumCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.count || 0), 0)
+      : Number(cell.count || 0);
     const averageCount = groupCells.length
-      ? groupCells.reduce((sum, point) => sum + point.count, 0) / groupCells.length
+      ? sumCount / groupCells.length
       : cell.count;
     const busCount = groupCells.length
       ? groupCells.reduce((sum, point) => sum + Number(point.busCount || 0), 0)
@@ -578,6 +925,18 @@ const App = () => {
     const trainCount = groupCells.length
       ? groupCells.reduce((sum, point) => sum + Number(point.trainCount || 0), 0)
       : Number(cell.trainCount || 0);
+    const populationCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.populationCount || 0), 0)
+      : Number(cell.populationCount || 0);
+    const busRatio = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.busRatio || 0), 0) / groupCells.length
+      : Number(cell.busRatio || 0);
+    const populationRatio = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.populationRatio || 0), 0) / groupCells.length
+      : Number(cell.populationRatio || 0);
+    const connectionCount = groupCells.length
+      ? groupCells.reduce((sum, point) => sum + Number(point.count || 0), 0)
+      : Number(cell.count || 0);
 
     L.popup({
       closeButton: true,
@@ -593,10 +952,21 @@ const App = () => {
           cellCount: groupCount,
           busCount,
           trainCount,
+          populationCount,
+          busRatio,
+          populationRatio,
+          sumCount: currentActiveLayer === 'active-connections' ? connectionCount : sumCount,
         },
         peakCount: Math.max(currentHeatSummary.peakCount || 1, 1),
         showBusStops: currentShowBusStops,
         showTrainStops: currentShowTrainStops,
+        activeLayer: currentActiveLayer,
+        activeConnectionsContext: {
+          enabled: timeFilterEnabledRef.current,
+          weekdayLabel: WEEKDAY_OPTIONS.find((option) => option.value === activeConnectionsWeekdayRef.current)?.label || 'Selected day',
+          timeLabel: activeConnectionsTimeRef.current,
+          windowMinutes: ACTIVE_CONNECTION_WINDOW_MINUTES,
+        },
       }))
       .openOn(map);
   }, [getHeatmapCellAt, scheduleDraw]);
@@ -656,7 +1026,15 @@ const App = () => {
       return;
     }
 
-    if (!heatSummary.points.length) {
+    const currentHeatmap = activeHeatmapLayer === 'population'
+      ? populationHeatSummary
+      : activeHeatmapLayer === 'combined'
+        ? combinedHeatSummary
+        : activeHeatmapLayer === 'active-connections'
+          ? activeConnectionsHeatSummary
+          : heatSummary;
+    
+    if (!currentHeatmap.points.length) {
       return;
     }
 
@@ -685,7 +1063,7 @@ const App = () => {
 
     const zoom = map.getZoom();
     const groupScale = getHeatmapGroupScale(zoom);
-    const peak = Math.max(heatSummary.peakCount || 1, 1);
+    const peak = Math.max(currentHeatmap.peakCount || 1, 1);
     const origin = map.containerPointToLayerPoint([0, 0]);
 
     const groupedCells = new Map();
@@ -721,8 +1099,10 @@ const App = () => {
       const y0 = yIndex * SQUARE_SIZE_METERS;
       const y1 = (yIndex + 1) * SQUARE_SIZE_METERS;
 
-      group.sumCount += cell.count;
+      group.sumCount += Number(cell.count || 0);
       group.cellCount += 1;
+      group.busRatioSum = (group.busRatioSum || 0) + Number(cell.busRatio || 0);
+      group.populationRatioSum = (group.populationRatioSum || 0) + Number(cell.populationRatio || 0);
       group.minX0 = Math.min(group.minX0, x0);
       group.maxX1 = Math.max(group.maxX1, x1);
       group.minY0 = Math.min(group.minY0, y0);
@@ -744,7 +1124,17 @@ const App = () => {
       const selected = selectedHeatGroupKeyRef.current === group.key;
 
       const ratio = Math.log(averageCount + 1) / Math.log(peak + 1);
-      context.fillStyle = getSquareColor(ratio);
+      let fillStyle = getSquareColor(ratio);
+
+      if (activeHeatmapLayer === 'combined') {
+        const busRatio = group.cellCount > 0 ? group.busRatioSum / group.cellCount : 0;
+        const populationRatio = group.cellCount > 0 ? group.populationRatioSum / group.cellCount : 0;
+        fillStyle = getCombinedHeatColor({ busRatio, populationRatio });
+      } else if (activeHeatmapLayer === 'active-connections') {
+        fillStyle = getActiveConnectionsHeatColor(ratio);
+      }
+
+      context.fillStyle = fillStyle;
       const baseAlpha = selected ? 0.78 : 0.4 + ratio * 0.55;
       context.globalAlpha = clamp(baseAlpha * heatmapOpacity, 0, 1);
       context.fillRect(x, y, squareWidth, squareHeight);
@@ -761,7 +1151,7 @@ const App = () => {
     });
 
     context.globalAlpha = 1;
-  }, [heatSummary, heatmapOpacity, resizeCanvas, showHeatmap]);
+  }, [heatSummary, populationHeatSummary, combinedHeatSummary, activeConnectionsHeatSummary, activeHeatmapLayer, heatmapOpacity, resizeCanvas, showHeatmap]);
 
   const updateStopDotsPaneOpacity = useCallback(() => {
     const map = mapInstance.current;
@@ -782,7 +1172,15 @@ const App = () => {
   useEffect(() => {
     const bucketMap = new Map();
 
-    heatSummary.points.forEach((cell) => {
+    const currentHeatmap = activeHeatmapLayer === 'population'
+      ? populationHeatSummary
+      : activeHeatmapLayer === 'combined'
+        ? combinedHeatSummary
+        : activeHeatmapLayer === 'active-connections'
+          ? activeConnectionsHeatSummary
+          : heatSummary;
+    
+    currentHeatmap.points.forEach((cell) => {
       const latBucket = Math.floor(cell.lat / BUCKET_DEGREES);
       const lngBucket = Math.floor(cell.lng / BUCKET_DEGREES);
       const key = `${latBucket}:${lngBucket}`;
@@ -795,7 +1193,7 @@ const App = () => {
     });
 
     pointsByBucketRef.current = bucketMap;
-  }, [heatSummary.points]);
+  }, [heatSummary, populationHeatSummary, combinedHeatSummary, activeConnectionsHeatSummary, activeHeatmapLayer]);
 
   useEffect(() => {
     const bucketMap = new Map();
@@ -819,57 +1217,207 @@ const App = () => {
     const requestId = activeRequestId.current + 1;
     activeRequestId.current = requestId;
 
-    beginLoadingTask('Heatmap wird geladen...', 18);
+    beginLoadingTask('Loading bus-stop and population heatmaps...', 18);
     setConnectionStatus('LOADING');
     console.info('[App] Heatmap load started', { requestId });
 
     try {
       const startTime = performance.now();
-      const result = await fetchDachBusStops();
+      const cachedBusHeatSummary = readCachedBusHeatSummary();
+
+      if (cachedBusHeatSummary?.summary) {
+        console.info('[App] Using cached bus-stops heatmap summary', {
+          clusterCount: cachedBusHeatSummary.summary.clusterCount,
+          peakCount: cachedBusHeatSummary.summary.peakCount,
+          totalStops: cachedBusHeatSummary.summary.totalStops,
+        });
+        setLoadingState((previous) => ({
+          ...previous,
+          message: 'Bus-stop heatmap ready, loading population density...',
+        }));
+        setHeatSummary(cachedBusHeatSummary.summary);
+      }
+
+      const populationPromise = fetchPopulationHeatmap();
+      const busStopsPromise = cachedBusHeatSummary
+        ? null
+        : fetchDachBusStops();
+
+      if (cachedBusHeatSummary) {
+        fetchDachBusStops({ forceRefresh: false })
+          .then((result) => {
+            if (activeRequestId.current !== requestId || !result?.summary) {
+              return;
+            }
+
+            console.info('[App] Bus-stops heatmap refreshed in background', {
+              requestId,
+              source: result.source,
+              totalStops: result.summary?.totalStops || 0,
+              peakCount: result.summary?.peakCount || 0,
+              clusterCount: result.summary?.clusterCount || 0,
+            });
+            setHeatSummary(result.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+            writeCachedBusHeatSummary(result);
+          })
+          .catch((error) => {
+            console.warn('[App] Background bus-stops heatmap refresh failed:', error);
+          });
+      }
+
+      const [populationResult, busStopsResult] = await Promise.allSettled(
+        busStopsPromise ? [populationPromise, busStopsPromise] : [populationPromise]
+      ).then((results) => (
+        busStopsPromise
+          ? [
+              results[0].status === 'fulfilled' ? results[0].value : null,
+              results[1].status === 'fulfilled' ? results[1].value : null,
+            ]
+          : [
+              results[0].status === 'fulfilled' ? results[0].value : null,
+              null,
+            ]
+      ));
+
       if (activeRequestId.current !== requestId) {
         console.info('[App] Heatmap load ignored because a newer request exists', { requestId });
         finishLoadingTask(60);
         return;
       }
 
-      console.info('[App] Heatmap load finished', {
-        requestId,
-        elapsedMs: Math.round(performance.now() - startTime),
-        source: result.source,
-        totalStops: result.summary?.totalStops || 0,
-        peakCount: result.summary?.peakCount || 0,
-        clusterCount: result.summary?.clusterCount || 0,
-      });
-      setHeatSummary(result.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
-      setDataSource(result.source);
-      setSourceError(result.error || '');
+      // Set bus-stops heatmap when no cache existed.
+      if (busStopsResult) {
+        console.info('[App] Bus-stops heatmap loaded', {
+          requestId,
+          elapsedMs: Math.round(performance.now() - startTime),
+          source: busStopsResult.source,
+          totalStops: busStopsResult.summary?.totalStops || 0,
+          peakCount: busStopsResult.summary?.peakCount || 0,
+          clusterCount: busStopsResult.summary?.clusterCount || 0,
+        });
+        setLoadingState((previous) => ({
+          ...previous,
+          message: 'Bus-stop heatmap loaded, finalizing population data...',
+        }));
+        setHeatSummary(busStopsResult.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+        writeCachedBusHeatSummary(busStopsResult);
+      }
+
+      // Set population heatmap
+      if (populationResult) {
+        console.info('[App] Population heatmap loaded', {
+          requestId,
+          elapsedMs: Math.round(performance.now() - startTime),
+          source: populationResult.source,
+          totalPopulation: populationResult.summary?.totalStops || 0,
+          peakDensity: populationResult.summary?.peakCount || 0,
+          clusterCount: populationResult.summary?.clusterCount || 0,
+        });
+        setLoadingState((previous) => ({
+          ...previous,
+          message: 'Population heatmap loaded, finishing map setup...',
+        }));
+        setPopulationHeatSummary(populationResult.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+      }
+
       setConnectionStatus('READY');
       finishLoadingTask(65);
-    } catch (error) {
+    } catch {
       if (activeRequestId.current !== requestId) {
         finishLoadingTask(60);
         return;
       }
 
-      setSourceError(error instanceof Error ? error.message : 'Loading failed.');
       setConnectionStatus('ERROR');
       finishLoadingTask(100);
     }
   }, [beginLoadingTask, finishLoadingTask]);
 
-  const loadAllStopDots = useCallback(async () => {
-    beginLoadingTask('Stop-Dots werden geladen...', 35);
+  const updateActiveConnectionsHeatmap = useCallback(async ({ weekday, time, timeEnabled, showLoading = true } = {}) => {
+    const requestId = activeConnectionsRequestId.current + 1;
+    activeConnectionsRequestId.current = requestId;
+
+    const selectedWeekday = Number.isFinite(Number(weekday)) ? Number(weekday) : activeConnectionsWeekdayRef.current;
+    const selectedTime = String(time || activeConnectionsTimeRef.current || '08:00');
+    const selectedTimeEnabled = typeof timeEnabled === 'boolean' ? timeEnabled : timeFilterEnabledRef.current;
+
+    if (showLoading) {
+      setTimeDataLoading(true);
+    }
+
+    try {
+      const result = await fetchActiveConnectionsHeatmap({
+        weekday: selectedWeekday,
+        time: selectedTime,
+        windowMinutes: ACTIVE_CONNECTION_WINDOW_MINUTES,
+        timeEnabled: selectedTimeEnabled,
+        forceRefresh: false,
+      });
+
+      if (activeConnectionsRequestId.current !== requestId) {
+        return;
+      }
+
+      setActiveConnectionsHeatSummary(result.summary || { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+    } catch (error) {
+      if (activeConnectionsRequestId.current !== requestId) {
+        return;
+      }
+
+      console.error('[App] Failed to load active connections heatmap:', error);
+      setActiveConnectionsHeatSummary({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
+    } finally {
+      if (activeConnectionsRequestId.current === requestId && showLoading) {
+        setTimeDataLoading(false);
+      }
+    }
+  }, []);
+
+  const loadAllStopDots = useCallback(async ({ forceRefresh = false } = {}) => {
+    const map = mapInstance.current;
+    const zoom = map?.getZoom() || 0;
+
+    if (!map || zoom < STOP_DOTS_MIN_ZOOM) {
+      stopDotsCacheRef.current.delete('viewport');
+      setAllStopDots([]);
+      setMaxBusesPerDay(1);
+      allStopDotsLoadedRef.current = false;
+      return;
+    }
+
+    const bounds = map.getBounds();
+    const cacheKey = [
+      'viewport',
+      zoom.toFixed(1),
+      bounds.getSouth().toFixed(2),
+      bounds.getWest().toFixed(2),
+      bounds.getNorth().toFixed(2),
+      bounds.getEast().toFixed(2),
+    ].join(':');
+    const cachedEntry = !forceRefresh ? stopDotsCacheRef.current.get(cacheKey) : null;
+
+    if (cachedEntry?.points?.length) {
+      console.info('[App] Using cached stop-dot dataset', { cacheKey, points: cachedEntry.points.length });
+      setAllStopDots(cachedEntry.points);
+      setMaxBusesPerDay(cachedEntry.maxBusesPerDay);
+      allStopDotsLoadedRef.current = true;
+      return;
+    }
+
     console.log('[App] Starting to load all stop dots...');
 
     try {
       const startTime = performance.now();
       console.log('[App] Fetching stop dots from API...');
+      const maxPoints = getStopDotDisplayLimit(zoom);
       const result = await fetchBusStopDots({
-        south: -90,
-        west: -180,
-        north: 90,
-        east: 180,
-        maxPoints: 0,
+        south: bounds.getSouth(),
+        west: bounds.getWest(),
+        north: bounds.getNorth(),
+        east: bounds.getEast(),
+        maxPoints: Math.max(400, Math.min(2400, maxPoints * 2)),
+        timeEnabled: false,
+        forceRefresh,
       });
       const fetchTime = performance.now() - startTime;
       console.log('[App] Stop dots fetched', {
@@ -886,11 +1434,15 @@ const App = () => {
       );
       setMaxBusesPerDay(Math.max(1, maxBuses));
       allStopDotsLoadedRef.current = true;
+      stopDotsCacheRef.current.set(cacheKey, {
+        points: result.points || [],
+        maxBusesPerDay: Math.max(1, maxBuses),
+      });
       console.log('[App] Stop dots loaded successfully', {
         loadedPoints: result.points?.length || 0,
         maxBusesPerDay: Math.max(1, maxBuses),
+        cacheKey,
       });
-      finishLoadingTask(100);
     } catch (error) {
       console.error('[App] Failed to load all stop dots:', error);
       console.error('[App] Error details:', {
@@ -901,9 +1453,22 @@ const App = () => {
       setAllStopDots([]);
       setMaxBusesPerDay(1);
       allStopDotsLoadedRef.current = true;
-      finishLoadingTask(100);
     }
-  }, [beginLoadingTask, finishLoadingTask]);
+  }, []);
+
+  const refreshTimeDependentData = useCallback(async ({ showLoading = false } = {}) => {
+    setTimeDataLoading(true);
+    try {
+      await updateActiveConnectionsHeatmap({
+        weekday: activeConnectionsWeekdayRef.current,
+        time: activeConnectionsTimeRef.current,
+        timeEnabled: timeFilterEnabledRef.current,
+        showLoading: false,
+      });
+    } finally {
+      setTimeDataLoading(false);
+    }
+  }, [updateActiveConnectionsHeatmap]);
 
   const updateStopDots = useCallback(() => {
     const map = mapInstance.current;
@@ -915,13 +1480,11 @@ const App = () => {
     const fade = getStopDotsFade(map.getZoom());
     if (fade <= 0) {
       stopDotsLayerRef.current.clearLayers();
-      setStopDotsMeta({ totalInView: 0, sampledCount: 0 });
       return;
     }
 
     if (!allStopDotsLoadedRef.current || allStopDots.length === 0) {
       stopDotsLayerRef.current.clearLayers();
-      setStopDotsMeta({ totalInView: 0, sampledCount: 0 });
       return;
     }
 
@@ -1097,7 +1660,7 @@ const App = () => {
       const groupCount = Number(dot.groupCount || 1);
       const isGrouped = groupCount > 1;
       const busesPerDay = Number(dot.busesPerDay || 0).toFixed(1);
-      const typeLabel = dot.isTrainStation ? 'Train station' : 'Bus stop';
+      const typeLabel = dot.isTrainStation ? 'Bahnhof' : 'Bushaltestelle';
       const isSelected = selectedStopIdRef.current === dot.id;
 
       let marker;
@@ -1220,20 +1783,7 @@ const App = () => {
       stopDotsLayerRef.current.addLayer(marker);
     });
 
-    setStopDotsMeta({
-      totalInView: visibleDots.length,
-      sampledCount: sampled.length,
-    });
   }, [allStopDots, maxBusesPerDay, showBusStops, showTrainStops, drawRouteOnMap, prefetchRouteGeometriesForStop]);
-
-  const handleTestDataApi = useCallback(async () => {
-    setIsTestingKey(true);
-    setKeyTestMessage('Testing data API...');
-
-    const result = await testDataApiConnection();
-    setKeyTestMessage(result.ok ? `Data API ok. Stops available: ${result.count}.` : `Data API failed: ${result.message}`);
-    setIsTestingKey(false);
-  }, []);
 
   useEffect(() => {
     if (mapContainer.current && !mapInstance.current) {
@@ -1266,17 +1816,23 @@ const App = () => {
         updateStopDotsPaneOpacity();
       };
 
+      const refreshStopDots = () => {
+        loadAllStopDots();
+      };
+
       const onHeatmapClick = (event) => {
         handleHeatmapSquareClick(event);
       };
 
       mapInstance.current.on('move zoom zoomanim moveend zoomend resize viewreset', redraw);
+      mapInstance.current.on('moveend zoomend', refreshStopDots);
       mapInstance.current.on('click', onHeatmapClick);
       window.addEventListener('resize', redraw);
 
       return () => {
         const map = mapInstance.current;
         map?.off('move zoom zoomanim moveend zoomend resize viewreset', redraw);
+        map?.off('moveend zoomend', refreshStopDots);
         map?.off('click', onHeatmapClick);
         window.removeEventListener('resize', redraw);
 
@@ -1309,7 +1865,7 @@ const App = () => {
     }
 
     return undefined;
-  }, [resizeCanvas, scheduleDraw, updateStopDotsPaneOpacity]);
+  }, [handleHeatmapSquareClick, loadAllStopDots, resizeCanvas, scheduleDraw, updateStopDotsPaneOpacity]);
 
   useEffect(() => {
     if (hasAutoLoaded.current) {
@@ -1319,7 +1875,8 @@ const App = () => {
     hasAutoLoaded.current = true;
     updateHeatmap();
     loadAllStopDots();
-  }, [updateHeatmap, loadAllStopDots]);
+    refreshTimeDependentData({ showLoading: true });
+  }, [updateHeatmap, loadAllStopDots, refreshTimeDependentData]);
 
   useEffect(() => () => {
     if (loadingHideTimerRef.current) {
@@ -1333,7 +1890,29 @@ const App = () => {
     }
 
     scheduleDraw();
-  }, [heatSummary, scheduleDraw]);
+  }, [heatSummary, populationHeatSummary, combinedHeatSummary, activeConnectionsHeatSummary, scheduleDraw]);
+
+  useEffect(() => {
+    if (!hasAutoLoaded.current || !timeFilterEnabled) {
+      return undefined;
+    }
+
+    if (timeRefreshTimerRef.current) {
+      clearTimeout(timeRefreshTimerRef.current);
+      timeRefreshTimerRef.current = null;
+    }
+
+    timeRefreshTimerRef.current = setTimeout(() => {
+      refreshTimeDependentData({ showLoading: false });
+    }, 280);
+
+    return () => {
+      if (timeRefreshTimerRef.current) {
+        clearTimeout(timeRefreshTimerRef.current);
+        timeRefreshTimerRef.current = null;
+      }
+    };
+  }, [activeConnectionsWeekday, activeConnectionsTime, timeFilterEnabled, refreshTimeDependentData]);
 
   useEffect(() => {
     const map = mapInstance.current;
@@ -1361,24 +1940,51 @@ const App = () => {
     };
   }, [updateStopDots, allStopDots, updateStopDotsPaneOpacity]);
 
-  const clearCache = () => {
-    if (window.confirm('Clear the currently loaded heatmap data?')) {
-      setHeatSummary({ points: [], peakCount: 0, totalStops: 0, clusterCount: 0 });
-      if (heatCanvas.current) {
-        const context = heatCanvas.current.getContext('2d');
-        if (context) {
-          context.clearRect(0, 0, heatCanvas.current.width, heatCanvas.current.height);
-        }
-      }
-      if (stopDotsLayerRef.current) {
-        stopDotsLayerRef.current.clearLayers();
-      }
-      setStopDotsMeta({ totalInView: 0, sampledCount: 0 });
-      setConnectionStatus('IDLE');
-    }
-  };
+  const currentHeatmap = activeHeatmapLayer === 'population'
+    ? populationHeatSummary
+    : activeHeatmapLayer === 'combined'
+      ? combinedHeatSummary
+      : activeHeatmapLayer === 'active-connections'
+        ? activeConnectionsHeatSummary
+      : heatSummary;
 
-  const peakLabel = heatSummary.peakCount > 0 ? `${heatSummary.peakCount} stops in one density cell` : 'No data yet';
+  const activeModeMeta = activeHeatmapLayer === 'population'
+    ? {
+        title: 'Bevölkerungsdichte',
+        subtitle: 'Die Helligkeit kodiert die Bevölkerungsdichte.',
+        primaryLabel: 'Gesamtbevölkerung',
+        peakLabel: 'Bevölkerungsmaximum',
+        cellLabel: 'Bevölkerungszellen',
+        filterLabel: 'Verkehrsfilter ausgeblendet',
+      }
+    : activeHeatmapLayer === 'combined'
+      ? {
+          title: 'Bivariate Dichte',
+          subtitle: 'Der Farbton kodiert die Haltestellendichte; die Helligkeit kodiert die Bevölkerungsdichte.',
+          primaryLabel: 'Gemeinsame Hotspots',
+          peakLabel: 'Kombiniertes Maximum',
+          cellLabel: 'Kombinierte Zellen',
+          filterLabel: 'Verkehrsfilter aktiv',
+        }
+      : activeHeatmapLayer === 'active-connections'
+        ? {
+            title: 'Aktive Verbindungen',
+            subtitle: timeFilterEnabled
+              ? `Verfügbare Abfahrten am ${WEEKDAY_OPTIONS.find((option) => option.value === activeConnectionsWeekday)?.label || 'ausgewählten Tag'} um ${activeConnectionsTime}.`
+              : 'Zeitfilter aus; alle Fahrplandaten werden angezeigt.',
+            primaryLabel: 'Verfügbare Verbindungen',
+            peakLabel: 'Verbindungsmaximum',
+            cellLabel: 'Verbindungszellen',
+            filterLabel: timeFilterEnabled ? 'Tages-/Zeitfilter aktiv' : 'Modus: alle Zeiten',
+          }
+      : {
+          title: 'Haltestellendichte',
+          subtitle: 'Der Farbton folgt der Verkehrsintensität von Cyan bis Gelb.',
+          primaryLabel: 'Bushaltestellen gesamt',
+          peakLabel: 'Maximum Haltestellendichte',
+          cellLabel: 'Haltestellenzellen',
+          filterLabel: 'Verkehrsfilter aktiv',
+        };
 
   return (
     <div className="h-screen w-full overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(34,197,94,0.16),_transparent_30%),linear-gradient(135deg,_#06101d,_#0b1728_50%,_#09111a)] text-slate-50">
@@ -1387,10 +1993,10 @@ const App = () => {
           <div className="border-b border-white/10 p-6">
             <div className="flex items-start justify-between gap-4">
               <div>
-                <p className="text-[10px] uppercase tracking-[0.35em] text-lime-300/80">Germany-wide transit atlas</p>
+                <p className="text-[10px] uppercase tracking-[0.35em] text-lime-300/80">Deutschlandweites ÖPNV-Atlas</p>
                 <h1 className="mt-2 text-3xl font-black tracking-tight text-white">EuroBus Atlas</h1>
                 <p className="mt-3 max-w-sm text-sm leading-6 text-slate-300">
-                  A professional density tool for bus stops and train stations, optimized for fast zooming and detailed inspection.
+                  Ein professionelles Dichtewerkzeug für Bushaltestellen und Bahnhöfe, optimiert für schnelles Zoomen und detaillierte Analyse.
                 </p>
               </div>
               <div className="rounded-3xl border border-lime-400/20 bg-lime-400/10 p-3 text-lime-300">
@@ -1403,7 +2009,130 @@ const App = () => {
           <div className="flex-1 space-y-4 overflow-y-auto p-6">
             <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
               <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
-                <Activity size={12} /> Visibility switches
+                <Activity size={12} /> Globale Zeitsteuerung
+              </div>
+
+              <div className="mt-4 space-y-3 text-xs text-slate-300">
+                <button
+                  type="button"
+                  onClick={() => setTimeFilterEnabled((previous) => !previous)}
+                  role="switch"
+                  aria-checked={timeFilterEnabled}
+                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${timeFilterEnabled ? 'border-sky-400/40 bg-sky-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                >
+                  <span>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Zeitfilter</span>
+                    <span className="block text-sm font-semibold text-white">{timeFilterEnabled ? 'Aktiv' : 'Alle Zeiten'}</span>
+                  </span>
+                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${timeFilterEnabled ? 'border-sky-300/40 bg-sky-500' : 'border-white/10 bg-slate-700'}`}>
+                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${timeFilterEnabled ? 'translate-x-5' : 'translate-x-1'}`} />
+                  </span>
+                </button>
+
+                <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${timeFilterEnabled ? '' : 'opacity-55'}`}>
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Wochentag</span>
+                    <select
+                      value={activeConnectionsWeekday}
+                      disabled={!timeFilterEnabled}
+                      onChange={(event) => setActiveConnectionsWeekday(Number(event.target.value))}
+                      className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-white outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {WEEKDAY_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Uhrzeit</span>
+                    <input
+                      type="time"
+                      value={activeConnectionsTime}
+                      disabled={!timeFilterEnabled}
+                      onChange={(event) => setActiveConnectionsTime(event.target.value)}
+                      className="mt-2 w-full rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 text-sm text-white outline-none disabled:cursor-not-allowed disabled:opacity-60"
+                    />
+                  </div>
+                  <p className="sm:col-span-2 text-[11px] leading-5 text-slate-400">
+                    {timeFilterEnabled
+                      ? `Abfahrten für ${WEEKDAY_OPTIONS.find((option) => option.value === activeConnectionsWeekday)?.label || 'ausgewählten Tag'} um ${activeConnectionsTime} werden angezeigt.`
+                      : 'Zeitfilter ist aus. Alle Fahrplandaten werden angezeigt.'}
+                  </p>
+                  {timeDataLoading ? (
+                    <div className="sm:col-span-2 flex items-center gap-2 rounded-2xl border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-sky-100">
+                      <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-sky-200 border-t-transparent" />
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.18em]">Zeit-Heatmap wird aktualisiert</span>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-3">
+                <div>
+                  <div className="flex items-center gap-2 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                    <Activity size={12} /> Heatmap-Modus
+                  </div>
+                  <h2 className="mt-3 text-lg font-black tracking-tight text-white">Wissenschaftlicher Dichte-Arbeitsbereich</h2>
+                  <p className="mt-1 text-xs leading-5 text-slate-400">{activeModeMeta.subtitle}</p>
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveHeatmapLayer('bus-stops')}
+                  aria-pressed={activeHeatmapLayer === 'bus-stops'}
+                  className={`rounded-2xl border px-4 py-3 text-left transition-colors ${activeHeatmapLayer === 'bus-stops' ? 'border-cyan-300/50 bg-cyan-500/15 text-white' : 'border-white/10 bg-slate-900/60 text-slate-300 hover:border-white/20 hover:bg-slate-900/80'}`}
+                >
+                  <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Mode 01</span>
+                  <span className="mt-1 block text-sm font-semibold">Bus-stop density</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveHeatmapLayer('population')}
+                  aria-pressed={activeHeatmapLayer === 'population'}
+                  className={`rounded-2xl border px-4 py-3 text-left transition-colors ${activeHeatmapLayer === 'population' ? 'border-amber-300/50 bg-amber-500/15 text-white' : 'border-white/10 bg-slate-900/60 text-slate-300 hover:border-white/20 hover:bg-slate-900/80'}`}
+                >
+                  <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Mode 02</span>
+                  <span className="mt-1 block text-sm font-semibold">Population density</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveHeatmapLayer('combined')}
+                  aria-pressed={activeHeatmapLayer === 'combined'}
+                  className={`rounded-2xl border px-4 py-3 text-left transition-colors ${activeHeatmapLayer === 'combined' ? 'border-violet-300/50 bg-violet-500/15 text-white' : 'border-white/10 bg-slate-900/60 text-slate-300 hover:border-white/20 hover:bg-slate-900/80'}`}
+                >
+                  <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Mode 03</span>
+                  <span className="mt-1 block text-sm font-semibold">Combined accessibility index</span>
+                </button>
+
+                <div className={`rounded-2xl border px-4 py-3 transition-colors ${activeHeatmapLayer === 'active-connections' ? 'border-sky-300/50 bg-sky-500/15 text-white' : 'border-white/10 bg-slate-900/60 text-slate-300 hover:border-white/20 hover:bg-slate-900/80'}`}>
+                  <button
+                    type="button"
+                    onClick={() => setActiveHeatmapLayer('active-connections')}
+                    aria-pressed={activeHeatmapLayer === 'active-connections'}
+                    className="flex w-full items-center justify-between text-left"
+                  >
+                    <span>
+                      <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Mode 04</span>
+                      <span className="mt-1 block text-sm font-semibold">Active connections</span>
+                    </span>
+                    <span className={`rounded-full border px-2 py-1 text-[10px] font-bold uppercase tracking-[0.18em] ${activeHeatmapLayer === 'active-connections' ? 'border-sky-300/40 bg-sky-500/20 text-sky-50' : 'border-white/10 bg-slate-950/50 text-slate-400'}`}>
+                      {activeHeatmapLayer === 'active-connections' ? 'Selected' : 'Enable'}
+                    </span>
+                  </button>
+
+                </div>
+              </div>
+            </section>
+
+            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
+              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
+                <Activity size={12} /> Filters
               </div>
 
               <div className="mt-4 space-y-3 text-xs text-slate-300">
@@ -1425,7 +2154,7 @@ const App = () => {
 
                 <div className={`rounded-2xl border px-3 py-2 ${showHeatmap ? 'border-emerald-400/30 bg-emerald-500/10' : 'border-white/10 bg-slate-900/60 opacity-70'}`}>
                   <div className="mb-2 flex items-center justify-between">
-                    <span className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Heatmap opacity</span>
+                    <span className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Opacity</span>
                     <span className="text-xs font-semibold text-white">{Math.round(heatmapOpacity * 100)}%</span>
                   </div>
                   <input
@@ -1440,107 +2169,117 @@ const App = () => {
                   />
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowBusStops((previous) => !previous)}
-                  role="switch"
-                  aria-checked={showBusStops}
-                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showBusStops ? 'border-sky-400/40 bg-sky-500/15' : 'border-white/10 bg-slate-900/60'}`}
-                >
-                  <span>
-                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Busstops</span>
-                    <span className="block text-sm font-semibold text-white">{showBusStops ? 'Visible' : 'Hidden'}</span>
-                  </span>
-                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showBusStops ? 'border-sky-300/40 bg-sky-500' : 'border-white/10 bg-slate-700'}`}>
-                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showBusStops ? 'translate-x-5' : 'translate-x-1'}`} />
-                  </span>
-                </button>
+                {activeHeatmapLayer === 'bus-stops' || activeHeatmapLayer === 'combined' || activeHeatmapLayer === 'active-connections' ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowBusStops((previous) => !previous)}
+                      role="switch"
+                      aria-checked={showBusStops}
+                      className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showBusStops ? 'border-cyan-400/40 bg-cyan-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                    >
+                      <span>
+                        <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Bus stops</span>
+                        <span className="block text-sm font-semibold text-white">{showBusStops ? 'Included' : 'Excluded'}</span>
+                      </span>
+                      <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showBusStops ? 'border-cyan-300/40 bg-cyan-500' : 'border-white/10 bg-slate-700'}`}>
+                        <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showBusStops ? 'translate-x-5' : 'translate-x-1'}`} />
+                      </span>
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowTrainStops((previous) => !previous)}
-                  role="switch"
-                  aria-checked={showTrainStops}
-                  className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showTrainStops ? 'border-rose-400/40 bg-rose-500/15' : 'border-white/10 bg-slate-900/60'}`}
-                >
-                  <span>
-                    <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Trainstops</span>
-                    <span className="block text-sm font-semibold text-white">{showTrainStops ? 'Visible' : 'Hidden'}</span>
-                  </span>
-                  <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showTrainStops ? 'border-rose-300/40 bg-rose-500' : 'border-white/10 bg-slate-700'}`}>
-                    <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showTrainStops ? 'translate-x-5' : 'translate-x-1'}`} />
-                  </span>
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowTrainStops((previous) => !previous)}
+                      role="switch"
+                      aria-checked={showTrainStops}
+                      className={`flex w-full items-center justify-between rounded-2xl border px-3 py-2 text-left transition-colors ${showTrainStops ? 'border-rose-400/40 bg-rose-500/15' : 'border-white/10 bg-slate-900/60'}`}
+                    >
+                      <span>
+                        <span className="block text-[10px] uppercase tracking-[0.18em] text-slate-400">Train stops</span>
+                        <span className="block text-sm font-semibold text-white">{showTrainStops ? 'Included' : 'Excluded'}</span>
+                      </span>
+                      <span className={`inline-flex h-7 w-12 items-center rounded-full border transition-colors ${showTrainStops ? 'border-rose-300/40 bg-rose-500' : 'border-white/10 bg-slate-700'}`}>
+                        <span className={`inline-block h-6 w-6 transform rounded-full bg-white shadow transition-transform ${showTrainStops ? 'translate-x-5' : 'translate-x-1'}`} />
+                      </span>
+                    </button>
 
-                <p className="text-[11px] text-slate-400">
-                  Visible markers in viewport: <strong className="text-white">{NUMBER_FORMAT.format(stopDotsMeta.sampledCount)}</strong>
+                    {activeHeatmapLayer === 'active-connections' ? (
+                      <p className="rounded-2xl border border-sky-400/20 bg-sky-500/10 px-3 py-2 text-[11px] leading-5 text-slate-300">
+                        Transit filters stay available in active mode and affect the stop-overlay view on top of the connection heatmap.
+                      </p>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="rounded-2xl border border-white/10 bg-slate-900/50 px-3 py-2 text-[11px] leading-5 text-slate-400">
+                    Transit filters are disabled for this heatmap mode.
+                  </p>
+                )}
+              </div>
+            </section>
+
+            <section className="grid grid-cols-3 gap-3">
+              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">{activeModeMeta.primaryLabel}</p>
+                <p className="mt-2 text-2xl font-black text-white tabular-nums">
+                  {activeHeatmapLayer === 'combined'
+                    ? NUMBER_FORMAT.format(combinedHeatSummary.overlapCount || 0)
+                    : NUMBER_FORMAT.format(currentHeatmap.totalStops)}
                 </p>
               </div>
-            </section>
-
-            <section className="grid grid-cols-2 gap-3">
               <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
-                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Loaded stops</p>
-                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.totalStops)}</p>
-              </div>
-              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
-                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Markers in view</p>
-                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(stopDotsMeta.sampledCount)}</p>
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">{activeModeMeta.peakLabel}</p>
+                <p className="mt-2 text-2xl font-black text-white tabular-nums">
+                  {activeHeatmapLayer === 'combined'
+                    ? `${Math.round((currentHeatmap.peakCount || 0) * 100)}%`
+                    : NUMBER_FORMAT.format(currentHeatmap.peakCount)}
+                </p>
               </div>
               <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
-                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Peak density</p>
-                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.peakCount)}</p>
-              </div>
-              <div className="rounded-3xl border border-white/10 bg-white/5 p-4 shadow-lg shadow-black/10">
-                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">Density cells</p>
-                <p className="mt-2 text-3xl font-black text-white tabular-nums">{NUMBER_FORMAT.format(heatSummary.clusterCount)}</p>
-              </div>
-            </section>
-
-            <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
-              <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
-                <Activity size={12} /> Marker legend
-              </div>
-              <div className="mt-4 space-y-4 text-xs text-slate-300">
-                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-blue-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500 shadow-lg shadow-blue-500/20" />
-                  <div>
-                    <p className="font-semibold text-white">Bus stop</p>
-                    <p>Blue ring, center color encodes stop frequency.</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border-[2.4px] border-red-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500 shadow-lg shadow-red-500/20" />
-                  <div>
-                    <p className="font-semibold text-white">Train station</p>
-                    <p>Red ring, center color encodes stop frequency.</p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3">
-                  <span className="inline-flex h-7 min-w-7 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 text-[11px] font-black text-emerald-300">18</span>
-                  <div>
-                    <p className="font-semibold text-white">Cluster badge</p>
-                    <p>A grouped marker when zoomed out.</p>
-                  </div>
-                </div>
-                <p className="text-[11px] leading-5 text-slate-400">
-                  Ring color shows stop type. Center color shifts from red to green by service frequency.
+                <p className="text-[10px] uppercase tracking-[0.24em] text-slate-400">{activeModeMeta.cellLabel}</p>
+                <p className="mt-2 text-2xl font-black text-white tabular-nums">
+                  {NUMBER_FORMAT.format(currentHeatmap.clusterCount)}
                 </p>
               </div>
             </section>
 
             <section className="rounded-[2rem] border border-white/10 bg-white/6 p-5 shadow-xl shadow-black/15">
               <div className="flex items-center gap-2 border-b border-white/10 pb-3 text-[10px] font-black uppercase tracking-[0.28em] text-slate-400">
-                <Info size={12} /> Data note
+                <Info size={12} /> Encoding
               </div>
-              <div className="mt-4 space-y-2 text-xs leading-5 text-slate-300">
-                <p>
-                  Source: {dataSource === 'fallback-dataset' ? 'Fallback dataset' : 'Local GTFS dataset'}
-                </p>
-                <p>
-                  Data is loaded locally from GTFS and rendered in the browser for smooth navigation and click interaction.
-                </p>
-              </div>
+              {activeHeatmapLayer === 'combined' ? (
+                <div className="mt-4 space-y-3 text-xs text-slate-300">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Low bus density</p>
+                      <div className="mt-2 h-8 rounded-xl bg-gradient-to-br from-cyan-300 via-cyan-500 to-cyan-950" />
+                    </div>
+                    <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                      <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">High bus density</p>
+                      <div className="mt-2 h-8 rounded-xl bg-gradient-to-br from-yellow-100 via-yellow-400 to-amber-500" />
+                    </div>
+                  </div>
+                  <div className="rounded-2xl border border-white/10 bg-slate-900/60 p-3">
+                    <p className="text-[10px] uppercase tracking-[0.18em] text-slate-400">Population brightness</p>
+                    <div className="mt-2 h-8 rounded-xl bg-[radial-gradient(circle_at_center,rgba(255,255,255,0.98),rgba(34,197,94,0.25)_45%,rgba(15,23,42,0.98)_100%)]" />
+                    <p className="mt-2 text-[11px] leading-5 text-slate-400">Bright cyan = many people, few bus stops. Light yellow = many bus stops, few people.</p>
+                  </div>
+                </div>
+              ) : activeHeatmapLayer === 'population' ? (
+                <div className="mt-4 space-y-3 text-xs text-slate-300">
+                  <div className="h-4 rounded-full bg-gradient-to-r from-slate-950 via-cyan-100 to-white" />
+                  <p className="text-[11px] leading-5 text-slate-400">Contrast follows population density, from dark low-density cells to bright high-density cells.</p>
+                </div>
+              ) : activeHeatmapLayer === 'active-connections' ? (
+                <div className="mt-4 space-y-3 text-xs text-slate-300">
+                  <div className="h-4 rounded-full bg-gradient-to-r from-slate-950 via-blue-500 to-yellow-300" />
+                  <p className="text-[11px] leading-5 text-slate-400">Dark blue means few available departures. Bright yellow means many connections at the selected weekday and time.</p>
+                </div>
+              ) : (
+                <div className="mt-4 space-y-3 text-xs text-slate-300">
+                  <div className="h-4 rounded-full bg-gradient-to-r from-cyan-300 via-yellow-300 to-yellow-500" />
+                  <p className="text-[11px] leading-5 text-slate-400">Bus-stop density runs from cyan to yellow, with brighter cells indicating higher population intensity.</p>
+                </div>
+              )}
             </section>
           </div>
         </aside>
@@ -1589,24 +2328,43 @@ const App = () => {
           ) : null}
           <div className="pointer-events-none absolute left-4 top-4 z-[900] w-[18rem] rounded-2xl border border-slate-700/40 bg-slate-950/82 p-3 text-slate-100 shadow-2xl backdrop-blur-md">
             <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-slate-300">Map legend</p>
-            <div className="mt-2">
-              <div className="flex items-center justify-between text-[10px] uppercase tracking-wide text-slate-300">
-                <span>Low density</span>
-                <span>High density</span>
+            {activeHeatmapLayer === 'combined' ? (
+              <div className="mt-2 space-y-2">
+                <div className="h-3 rounded-full bg-gradient-to-r from-cyan-300 via-cyan-500 to-yellow-400" />
+                <div className="grid grid-cols-2 gap-2 text-[10px] uppercase tracking-wide text-slate-300">
+                  <span>Low bus density</span>
+                  <span className="text-right">High bus density</span>
+                </div>
+                <p className="text-[11px] text-slate-300">Brightness increases with population density. Bright cyan = many people, few bus stops. Light yellow = many bus stops, few people.</p>
               </div>
-              <div className="mt-1 h-2.5 rounded-full bg-gradient-to-r from-red-500 via-yellow-400 to-lime-500" />
-              <p className="mt-1 text-[11px] text-slate-300">Base heat square: 9.0 km²</p>
-            </div>
-            <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
-              <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
-                <span className="inline-flex h-4 w-4 rounded-full border-2 border-blue-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500" />
-                <span>Bus stop</span>
+            ) : activeHeatmapLayer === 'population' ? (
+              <div className="mt-2 space-y-2">
+                <div className="h-3 rounded-full bg-gradient-to-r from-slate-950 via-cyan-200 to-white" />
+                <div className="grid grid-cols-2 gap-2 text-[10px] uppercase tracking-wide text-slate-300">
+                  <span>Low density</span>
+                  <span className="text-right">High density</span>
+                </div>
+                <p className="text-[11px] text-slate-300">Population density uses contrast only; bright cells indicate more people.</p>
               </div>
-              <div className="flex items-center gap-2 rounded-xl border border-slate-700/50 bg-slate-900/65 p-2">
-                <span className="inline-flex h-4 w-4 rounded-full border-2 border-red-500 bg-gradient-to-br from-red-500 via-yellow-400 to-lime-500" />
-                <span>Train stop</span>
+            ) : activeHeatmapLayer === 'active-connections' ? (
+              <div className="mt-2 space-y-2">
+                <div className="h-3 rounded-full bg-gradient-to-r from-slate-950 via-blue-500 to-yellow-300" />
+                <div className="grid grid-cols-2 gap-2 text-[10px] uppercase tracking-wide text-slate-300">
+                  <span>Few connections</span>
+                  <span className="text-right">Many connections</span>
+                </div>
+                <p className="text-[11px] text-slate-300">Active departures in the selected weekday/time window, shown from dark blue to bright yellow.</p>
               </div>
-            </div>
+            ) : (
+              <div className="mt-2 space-y-2">
+                <div className="h-3 rounded-full bg-gradient-to-r from-cyan-300 via-yellow-300 to-yellow-500" />
+                <div className="grid grid-cols-2 gap-2 text-[10px] uppercase tracking-wide text-slate-300">
+                  <span>Low bus density</span>
+                  <span className="text-right">High bus density</span>
+                </div>
+                <p className="text-[11px] text-slate-300">Bus-stop density runs from cyan to yellow.</p>
+              </div>
+            )}
           </div>
         </main>
       </div>

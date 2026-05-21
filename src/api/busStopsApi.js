@@ -52,14 +52,105 @@ export const fetchDachBusStops = async ({ forceRefresh = false } = {}) => {
   return result
 }
 
-export const fetchBusStopDots = async ({ south, west, north, east, maxPoints = 12000 }) => {
+export const fetchPopulationHeatmap = async ({ forceRefresh = false } = {}) => {
+  logInfo('fetchPopulationHeatmap called. Refresh:', forceRefresh)
+  const url = forceRefresh ? '/api/population-heatmap?refresh=1' : '/api/population-heatmap'
+  const startTime = performance.now()
+  console.log(`[API Client] Fetching population heatmap from ${url}`)
+  
+  try {
+    const response = await fetch(url)
+    console.log(`[API Client] Population heatmap response status: ${response.status} in ${(performance.now() - startTime).toFixed(0)}ms`)
+
+    if (!response.ok) {
+      throw new Error(`Population heatmap API failed with status ${response.status}`)
+    }
+
+    const payload = await response.json()
+    console.log('[API Client] Population heatmap payload:', {
+      source: payload.source || 'unknown',
+      totalPopulation: Number(payload?.summary?.totalStops || 0),
+      peakDensity: Number(payload?.summary?.peakCount || 0),
+      clusterCount: Number(payload?.summary?.clusterCount || 0),
+    })
+    
+    return {
+      source: payload.source || 'population-unknown',
+      error: payload.error || '',
+      summary: normalizeSummary(payload),
+    }
+  } catch (error) {
+    console.error(`[API Client] Population heatmap fetch failed:`, error)
+    throw error
+  }
+}
+
+export const fetchActiveConnectionsHeatmap = async ({ weekday = 1, time = '08:00', windowMinutes = 60, timeEnabled = true, forceRefresh = false } = {}) => {
+  logInfo('fetchActiveConnectionsHeatmap called.', { weekday, time, windowMinutes, timeEnabled, forceRefresh })
+  const query = new URLSearchParams({
+    weekday: String(weekday),
+    time: String(time),
+    windowMinutes: String(windowMinutes),
+    timeEnabled: timeEnabled ? '1' : '0',
+  })
+
+  if (forceRefresh) {
+    query.set('refresh', '1')
+  }
+
+  const url = `/api/active-connections-heatmap?${query.toString()}`
+  const startTime = performance.now()
+  console.log(`[API Client] Fetching active connections heatmap from ${url}`)
+
+  try {
+    const response = await fetch(url)
+    console.log(`[API Client] Active connections response status: ${response.status} in ${(performance.now() - startTime).toFixed(0)}ms`)
+
+    if (!response.ok) {
+      throw new Error(`Active connections heatmap API failed with status ${response.status}`)
+    }
+
+    const payload = await response.json()
+    console.log('[API Client] Active connections payload:', {
+      source: payload.source || 'unknown',
+      totalConnections: Number(payload?.summary?.totalStops || 0),
+      peakCount: Number(payload?.summary?.peakCount || 0),
+      clusterCount: Number(payload?.summary?.clusterCount || 0),
+      weekday: payload.weekdayLabel || 'unknown',
+      time: payload.timeMinutes,
+    })
+
+    return {
+      source: payload.source || 'active-connections-unknown',
+      error: payload.error || '',
+      weekdayIndex: Number(payload.weekdayIndex || weekday),
+      weekdayLabel: String(payload.weekdayLabel || ''),
+      timeMinutes: Number(payload.timeMinutes || 0),
+      windowMinutes: Number(payload.windowMinutes || windowMinutes),
+      summary: normalizeSummary(payload),
+    }
+  } catch (error) {
+    console.error('[API Client] Active connections fetch failed:', error)
+    throw error
+  }
+}
+
+export const fetchBusStopDots = async ({ south, west, north, east, maxPoints = 12000, weekday = 1, time = '08:00', windowMinutes = 60, timeEnabled = true, forceRefresh = false }) => {
   const query = new URLSearchParams({
     south: String(south),
     west: String(west),
     north: String(north),
     east: String(east),
     maxPoints: String(maxPoints),
+    weekday: String(weekday),
+    time: String(time),
+    windowMinutes: String(windowMinutes),
+    timeEnabled: timeEnabled ? '1' : '0',
   })
+
+  if (forceRefresh) {
+    query.set('refresh', '1')
+  }
 
   const url = `/api/bus-stops/points?${query.toString()}`
   console.log(`[API Client] Fetching bus stop dots from ${url}`);

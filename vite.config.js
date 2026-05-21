@@ -6,6 +6,9 @@ import fs from 'fs'
 import path from 'path'
 import readline from 'readline'
 import { Pool } from 'pg'
+import proj4 from 'proj4'
+
+proj4.defs('EPSG:3035', '+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs')
 
 // Load cached DACH data on startup
 let cachedDachStops = []
@@ -143,6 +146,7 @@ const isInsideGermanyBorder = (lat, lng) => {
 }
 
 const CACHE_TTL_MS = 1000 * 60 * 30
+const ACTIVE_CONNECTION_SUMMARY_TTL_MS = 1000 * 60 * 10
 const TILE_COLUMNS = 4
 const TILE_ROWS = 4
 const MAX_CONCURRENT_TILES = 1
@@ -162,6 +166,10 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.kumi.systems/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
 ]
+
+const GTFS_WEEKDAY_COLUMNS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+const GTFS_WEEKDAY_LABELS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+const ACTIVE_CONNECTION_WINDOW_MINUTES = 60
 
 const buildTiles = (bounds) => {
   const lngSpan = (bounds.maxLon - bounds.minLon) / TILE_COLUMNS
@@ -350,6 +358,90 @@ const toGtfsDateNumber = (date) => {
   return Number(`${year}${month}${day}`)
 }
 
+const fromGtfsDateNumber = (value) => {
+  const text = String(value || '').trim()
+
+  if (!/^\d{8}$/.test(text)) {
+    return null
+  }
+
+  const year = Number.parseInt(text.slice(0, 4), 10)
+  const month = Number.parseInt(text.slice(4, 6), 10)
+  const day = Number.parseInt(text.slice(6, 8), 10)
+
+  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+    return null
+  }
+
+  return new Date(Date.UTC(year, month - 1, day))
+}
+
+const parseGtfsTimeToMinutes = (value) => {
+  const parts = String(value || '').trim().split(':')
+
+  if (parts.length < 2) {
+    return Number.NaN
+  }
+
+  const hours = Number.parseInt(parts[0], 10)
+  const minutes = Number.parseInt(parts[1], 10)
+
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) {
+    return Number.NaN
+  }
+
+  return (hours * 60) + minutes
+}
+
+const parseBooleanParam = (value, defaultValue = false) => {
+  if (value === null || value === undefined || value === '') {
+    return defaultValue
+  }
+
+  const normalized = String(value).trim().toLowerCase()
+
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) {
+    return true
+  }
+
+  if (['0', 'false', 'no', 'off'].includes(normalized)) {
+    return false
+  }
+
+  return defaultValue
+}
+
+const getReferenceDateForWeekday = (weekdayIndex, minDateNumber = null, maxDateNumber = null) => {
+  const normalizedWeekday = Math.max(0, Math.min(6, Number(weekdayIndex) || 0))
+
+  const rangeStart = fromGtfsDateNumber(minDateNumber)
+  const rangeEnd = fromGtfsDateNumber(maxDateNumber)
+
+  if (rangeStart && rangeEnd) {
+    const forward = new Date(rangeStart)
+    const forwardDelta = (normalizedWeekday - forward.getUTCDay() + 7) % 7
+    forward.setUTCDate(forward.getUTCDate() + forwardDelta)
+
+    if (toGtfsDateNumber(forward) <= maxDateNumber) {
+      return forward
+    }
+
+    const backward = new Date(rangeEnd)
+    const backwardDelta = (backward.getUTCDay() - normalizedWeekday + 7) % 7
+    backward.setUTCDate(backward.getUTCDate() - backwardDelta)
+
+    if (toGtfsDateNumber(backward) >= minDateNumber) {
+      return backward
+    }
+  }
+
+  const reference = new Date()
+  const currentWeekday = reference.getUTCDay()
+  const delta = (normalizedWeekday - currentWeekday + 7) % 7
+  reference.setUTCDate(reference.getUTCDate() + delta)
+  return reference
+}
+
 const isBusRouteType = (routeType) => {
   const numericType = parseGtfsNumber(routeType, NaN)
 
@@ -393,8 +485,14 @@ const ensureDbIndexes = async () => {
       'CREATE INDEX IF NOT EXISTS idx_trips_service ON trips (service_id)',
       'CREATE INDEX IF NOT EXISTS idx_stop_times_trip ON stop_times (trip_id)',
       'CREATE INDEX IF NOT EXISTS idx_stop_times_stop ON stop_times (stop_id)',
+      'CREATE INDEX IF NOT EXISTS idx_stop_times_stop_trip ON stop_times (stop_id, trip_id)',
+      'CREATE INDEX IF NOT EXISTS idx_stop_times_trip_stop ON stop_times (trip_id, stop_id)',
+      'CREATE INDEX IF NOT EXISTS idx_trips_service_route ON trips (service_id, route_id)',
       'CREATE INDEX IF NOT EXISTS idx_calendar_service ON calendar (service_id)',
+      'CREATE INDEX IF NOT EXISTS idx_calendar_range ON calendar (start_date, end_date)',
       'CREATE INDEX IF NOT EXISTS idx_calendar_dates_service ON calendar_dates (service_id)',
+      'CREATE INDEX IF NOT EXISTS idx_calendar_dates_date_service_type ON calendar_dates (date, service_id, exception_type)',
+      'CREATE INDEX IF NOT EXISTS idx_population_grid_coords ON population_grid (lat, lng)',
     ]
     for (const sql of indexes) {
       await dbQuery(sql)
@@ -402,6 +500,118 @@ const ensureDbIndexes = async () => {
     console.log('[DB] Indexes created/verified')
   } catch (err) {
     console.warn('[DB] Could not create indexes (they may already exist):', err.message)
+  }
+}
+
+// EPSG:3035 (ETRS89-LAEA) to WGS84 conversion
+const laea2wgs84 = (x, y) => {
+  const [lng, lat] = proj4('EPSG:3035', 'WGS84', [Number(x), Number(y)])
+  return { lat: Number(lat.toFixed(6)), lng: Number(lng.toFixed(6)) }
+}
+
+// Initialize population table and import data
+const initializePopulationData = async () => {
+  if (!USE_DB) {
+    console.log('[Population] DB not configured, skipping population data initialization')
+    return
+  }
+  
+  try {
+    console.log('[Population] Checking population_grid table...')
+    
+    // Create table if it doesn't exist
+    await dbQuery(`
+      CREATE TABLE IF NOT EXISTS population_grid (
+        id SERIAL PRIMARY KEY,
+        grid_id VARCHAR(50) UNIQUE NOT NULL,
+        x_epsg3035 BIGINT,
+        y_epsg3035 BIGINT,
+        lat DECIMAL(10, 6),
+        lng DECIMAL(10, 6),
+        population_count INTEGER,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `)
+    
+    // Check if table is populated
+    const checkRows = await dbQuery('SELECT COUNT(*) as cnt FROM population_grid')
+    const rowCount = checkRows[0]?.cnt || 0
+    
+    if (rowCount > 0) {
+      console.log(`[Population] Table already populated with ${rowCount} rows`)
+      return
+    }
+    
+    console.log('[Population] Table is empty, preparing to import CSV data...')
+    
+    // Load 1km population CSV
+    const populationCsvPath = 'c:\\Dokumente\\DHBW\\Semester_6\\Data_Science\\Datensatz Bevölkerung\\Zensus2022_Bevoelkerungszahl\\Zensus2022_Bevoelkerungszahl_1km-Gitter.csv'
+    
+    if (!fs.existsSync(populationCsvPath)) {
+      console.warn(`[Population] CSV file not found at ${populationCsvPath}`)
+      return
+    }
+    
+    const startTime = performance.now()
+    let importedCount = 0
+    let headerParsed = false
+    let gridIdIdx = -1, xIdx = -1, yIdx = -1, populationIdx = -1
+    
+    const readPopulation = readline.createInterface({
+      input: fs.createReadStream(populationCsvPath, { encoding: 'utf-8' }),
+      crlfDelay: Infinity,
+    })
+    
+    for await (const line of readPopulation) {
+      if (!line.trim()) continue
+      
+      // Parse semicolon-separated values
+      const fields = line.split(';')
+      
+      if (!headerParsed) {
+        gridIdIdx = fields.indexOf('GITTER_ID_1km')
+        xIdx = fields.indexOf('x_mp_1km')
+        yIdx = fields.indexOf('y_mp_1km')
+        populationIdx = fields.indexOf('Einwohner')
+        headerParsed = true
+        console.log(`[Population] CSV headers parsed: gridId=${gridIdIdx}, x=${xIdx}, y=${yIdx}, pop=${populationIdx}`)
+        continue
+      }
+      
+      const gridId = fields[gridIdIdx]?.trim()
+      const x = parseInt(fields[xIdx], 10)
+      const y = parseInt(fields[yIdx], 10)
+      const population = parseInt(fields[populationIdx], 10)
+      
+      if (!gridId || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(population)) {
+        continue
+      }
+      
+      // Convert EPSG:3035 to WGS84
+      const { lat, lng } = laea2wgs84(x, y)
+      
+      // Insert or update
+      try {
+        await dbQuery(`
+          INSERT INTO population_grid (grid_id, x_epsg3035, y_epsg3035, lat, lng, population_count)
+          VALUES ($1, $2, $3, $4, $5, $6)
+          ON CONFLICT (grid_id) DO UPDATE SET population_count = $6
+        `, [gridId, x, y, lat, lng, population])
+        
+        importedCount++
+        
+        if (importedCount % 10000 === 0) {
+          console.log(`[Population] Imported ${importedCount} records...`)
+        }
+      } catch (err) {
+        console.warn(`[Population] Failed to import row for grid ${gridId}:`, err.message)
+      }
+    }
+    
+    const duration = performance.now() - startTime
+    console.log(`[Population] Import complete: ${importedCount} rows imported in ${duration.toFixed(0)}ms`)
+  } catch (err) {
+    console.error('[Population] Failed to initialize population data:', err)
   }
 }
 
@@ -2162,13 +2372,44 @@ const samplePoints = (points, maxPoints) => {
   return sampled
 }
 
-const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX_STOP_POINTS_RESPONSE }) => {
+const getStopPointsInBounds = async ({
+  south,
+  west,
+  north,
+  east,
+  maxPoints = MAX_STOP_POINTS_RESPONSE,
+  weekdayIndex = 1,
+  timeMinutes = 8 * 60,
+  windowMinutes = ACTIVE_CONNECTION_WINDOW_MINUTES,
+  timeFilterEnabled = true,
+} = {}) => {
   // Prefer DB-backed lookup when configured
   if (USE_DB) {
     try {
       const startTime = performance.now()
       const limit = maxPoints > 0 ? Math.max(maxPoints * 2, 2000) : null
       console.log(`[DB] getStopPointsInBounds start bounds=[${south}, ${west}, ${north}, ${east}] maxPoints=${maxPoints} limit=${limit === null ? 'none' : limit}`)
+      const normalizedWeekday = Math.max(0, Math.min(6, Number(weekdayIndex) || 0))
+      const normalizedTimeMinutes = Math.max(0, Math.floor(Number(timeMinutes) || 0))
+      const normalizedWindowMinutes = Math.max(15, Math.floor(Number(windowMinutes) || ACTIVE_CONNECTION_WINDOW_MINUTES))
+      const timeExpr = `((split_part(COALESCE(NULLIF(st.departure_time, ''), NULLIF(st.arrival_time, '')), ':', 1)::int * 60) + split_part(COALESCE(NULLIF(st.departure_time, ''), NULLIF(st.arrival_time, '')), ':', 2)::int)`
+
+      let referenceDateNumber = null
+      if (timeFilterEnabled) {
+        const calendarBoundsRows = await dbQuery(`
+          SELECT
+            MIN(start_date) AS min_start_date,
+            MAX(end_date) AS max_end_date
+          FROM calendar
+        `)
+        const calendarBounds = calendarBoundsRows[0] || {}
+        const referenceDate = getReferenceDateForWeekday(
+          normalizedWeekday,
+          calendarBounds.min_start_date,
+          calendarBounds.max_end_date,
+        )
+        referenceDateNumber = toGtfsDateNumber(referenceDate)
+      }
       
       // STEP 1: Get all stops in viewport bounds with complete data
       const stopsRows = await dbQuery(
@@ -2196,8 +2437,51 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
       const stopIds = stopsRows.map(r => String(r.stop_id))
 
       // STEP 2: Get route info for these stops with trip frequency
-      const routesByStopRows = await dbQuery(`
-        SELECT DISTINCT
+      const routesByStopRows = await dbQuery(timeFilterEnabled ? `
+        WITH calendar_active AS (
+          SELECT service_id
+          FROM calendar
+          WHERE start_date <= $2
+            AND end_date >= $2
+            AND ${GTFS_WEEKDAY_COLUMNS[normalizedWeekday] || 'monday'} = 1
+        ),
+        calendar_added AS (
+          SELECT service_id
+          FROM calendar_dates
+          WHERE date = $2
+            AND exception_type = 1
+        ),
+        calendar_removed AS (
+          SELECT service_id
+          FROM calendar_dates
+          WHERE date = $2
+            AND exception_type = 2
+        ),
+        active_services AS (
+          SELECT service_id FROM calendar_active
+          UNION
+          SELECT service_id FROM calendar_added
+          EXCEPT
+          SELECT service_id FROM calendar_removed
+        )
+        SELECT
+          st.stop_id,
+          t.route_id,
+          r.route_type,
+          r.route_short_name,
+          r.route_long_name,
+          r.route_color,
+          COUNT(DISTINCT t.trip_id) as trip_count
+        FROM stop_times st
+        JOIN trips t ON st.trip_id = t.trip_id
+        JOIN routes r ON t.route_id = r.route_id
+        JOIN active_services a ON a.service_id = t.service_id
+        WHERE st.stop_id = ANY($1)
+          AND ${timeExpr} >= $3
+          AND ${timeExpr} < $4
+        GROUP BY st.stop_id, t.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
+      ` : `
+        SELECT
           st.stop_id,
           t.route_id,
           r.route_type,
@@ -2210,7 +2494,9 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
         JOIN routes r ON t.route_id = r.route_id
         WHERE st.stop_id = ANY($1)
         GROUP BY st.stop_id, t.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
-      `, [stopIds])
+      `, timeFilterEnabled
+        ? [stopIds, referenceDateNumber, normalizedTimeMinutes, normalizedTimeMinutes + normalizedWindowMinutes]
+        : [stopIds])
       console.log(`[DB] getStopPointsInBounds route rows: ${routesByStopRows.length}`)
 
       // Build lookup: stop_id -> routes with metadata and trip counts
@@ -2263,7 +2549,7 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
         const stopId = String(r.stop_id)
         const routes = stopRoutesMap.get(stopId) || { busRouteIds: new Set(), railRouteIds: new Set() }
         
-        // Calculate trip frequency: sum trips per route type, weekday factor = 0.7
+        // Calculate trip frequency from the currently active timetable slice.
         let busTripCount = 0
         for (const routeId of routes.busRouteIds) {
           const tripKey = `${stopId}:${routeId}`
@@ -2275,8 +2561,8 @@ const getStopPointsInBounds = async ({ south, west, north, east, maxPoints = MAX
           railTripCount += routeTripCountMap.get(tripKey) || 1
         }
 
-        const busesPerDay = Number((busTripCount * 0.7).toFixed(1))
-        const railTripsPerDay = Number((railTripCount * 0.5).toFixed(1))
+        const busesPerDay = Number(busTripCount.toFixed(1))
+        const railTripsPerDay = Number(railTripCount.toFixed(1))
         const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
 
         const busRouteEntries = Array.from(routes.busRouteIds)
@@ -2646,6 +2932,362 @@ const getBusStopSummary = async (forceRefresh = false) => {
   return localResult
 }
 
+// Population-specific heatmap summary
+const POPULATION_SUMMARY_VERSION = 3
+const populationSummaryCache = {
+  payload: null,
+  expiresAt: 0,
+  version: POPULATION_SUMMARY_VERSION,
+}
+
+const getPopulationSummary = async (forceRefresh = false) => {
+  const now = Date.now()
+
+  // Return cached result if still valid and not forced refresh
+  if (!forceRefresh && populationSummaryCache.payload && populationSummaryCache.expiresAt > now && populationSummaryCache.version === POPULATION_SUMMARY_VERSION) {
+    console.log(`[Population] Returning cached population heatmap summary (ttl=${Math.max(0, populationSummaryCache.expiresAt - now)}ms)`)
+    return populationSummaryCache.payload
+  }
+
+  // Load heatmap from DB
+  if (USE_DB) {
+    try {
+      const startTime = performance.now()
+      console.log(`[Population] Loading population grid for heatmap summary... forceRefresh=${forceRefresh}`)
+      
+      // Load all population grid cells and recompute WGS84 from the stored EPSG:3035 coordinates.
+      // This keeps existing rows valid after transform fixes without requiring a full reimport.
+      const gridRows = await dbQuery('SELECT x_epsg3035, y_epsg3035, population_count FROM population_grid WHERE population_count > 0')
+      console.log(`[Population] Population grid rows: ${gridRows.length}`)
+
+      // Convert to format compatible with existing heatmap summarizer
+      const populationPoints = gridRows.map(r => ({
+        ...laea2wgs84(Number(r.x_epsg3035), Number(r.y_epsg3035)),
+        isTrainStation: false, // Not applicable for population
+        count: Number(r.population_count || 0)
+      }))
+
+      // Use a custom summarization that respects the population grid cell boundaries
+      const summary = summarizePopulation(populationPoints)
+      const dbResult = {
+        summaryVersion: POPULATION_SUMMARY_VERSION,
+        source: 'population-database',
+        updatedAt: new Date().toISOString(),
+        error: '',
+        summary,
+      }
+
+      console.log(`[Population] Heatmap summary ready in ${(performance.now() - startTime).toFixed(0)}ms: totalPopulation=${summary.totalStops}, peakDensity=${summary.peakCount}, clusterCount=${summary.clusterCount}`)
+
+      populationSummaryCache.payload = dbResult
+      populationSummaryCache.expiresAt = Date.now() + CACHE_TTL_MS
+      populationSummaryCache.version = POPULATION_SUMMARY_VERSION
+      return dbResult
+    } catch (err) {
+      console.error('[Population] Failed to load summary from DB:', err)
+    }
+  }
+
+  // Fallback: empty population heatmap
+  const fallbackResult = {
+    summaryVersion: POPULATION_SUMMARY_VERSION,
+    source: 'population-fallback',
+    updatedAt: new Date().toISOString(),
+    error: 'Population data not available',
+    summary: {
+      points: [],
+      peakCount: 0,
+      totalStops: 0,
+      clusterCount: 0,
+    },
+  }
+
+  console.log('[Population] Heatmap summary fallback used')
+
+  populationSummaryCache.payload = fallbackResult
+  populationSummaryCache.expiresAt = Date.now() + CACHE_TTL_MS
+  populationSummaryCache.version = POPULATION_SUMMARY_VERSION
+
+  return fallbackResult
+}
+
+// Custom population summarizer - similar to summarizeStops but for population density
+const summarizePopulation = (populationCells) => {
+  const gridSouthWest = projectToWebMercator(GERMANY_GRID_BOUNDS.minLat, GERMANY_GRID_BOUNDS.minLon)
+  const gridNorthEast = projectToWebMercator(GERMANY_GRID_BOUNDS.maxLat, GERMANY_GRID_BOUNDS.maxLon)
+
+  const minX = Math.min(gridSouthWest.x, gridNorthEast.x)
+  const maxX = Math.max(gridSouthWest.x, gridNorthEast.x)
+  const minY = Math.min(gridSouthWest.y, gridNorthEast.y)
+  const maxY = Math.max(gridSouthWest.y, gridNorthEast.y)
+
+  const minXIndex = Math.floor(minX / DENSITY_CELL_SIZE_METERS)
+  const maxXIndex = Math.floor((maxX - 1e-9) / DENSITY_CELL_SIZE_METERS)
+  const minYIndex = Math.floor(minY / DENSITY_CELL_SIZE_METERS)
+  const maxYIndex = Math.floor((maxY - 1e-9) / DENSITY_CELL_SIZE_METERS)
+
+  const densityCounts = new Map()
+
+  populationCells.forEach((cell) => {
+    if (!isInsideGermanyBorder(cell.lat, cell.lng)) {
+      return
+    }
+
+    const projected = projectToWebMercator(cell.lat, cell.lng)
+    const xIndex = Math.floor(projected.x / DENSITY_CELL_SIZE_METERS)
+    const yIndex = Math.floor(projected.y / DENSITY_CELL_SIZE_METERS)
+
+    if (xIndex < minXIndex || xIndex > maxXIndex || yIndex < minYIndex || yIndex > maxYIndex) {
+      return
+    }
+
+    const key = `${xIndex}:${yIndex}`
+    if (!densityCounts.has(key)) {
+      densityCounts.set(key, { count: 0 })
+    }
+
+    const counts = densityCounts.get(key)
+    counts.count += cell.count // Sum population in this density cell
+  })
+
+  const points = []
+
+  for (let yIndex = minYIndex; yIndex <= maxYIndex; yIndex += 1) {
+    for (let xIndex = minXIndex; xIndex <= maxXIndex; xIndex += 1) {
+      const key = `${xIndex}:${yIndex}`
+      const counts = densityCounts.get(key) || { count: 0 }
+
+      const x0 = xIndex * DENSITY_CELL_SIZE_METERS
+      const x1 = (xIndex + 1) * DENSITY_CELL_SIZE_METERS
+      const y0 = yIndex * DENSITY_CELL_SIZE_METERS
+      const y1 = (yIndex + 1) * DENSITY_CELL_SIZE_METERS
+
+      const center = unprojectFromWebMercator(
+        (x0 + x1) / 2,
+        (y0 + y1) / 2,
+      )
+
+      if (!isInsideGermanyBorder(center.lat, center.lng)) {
+        continue
+      }
+
+      const northWest = unprojectFromWebMercator(x0, y1)
+      const southEast = unprojectFromWebMercator(x1, y0)
+
+      points.push({
+        lat: center.lat,
+        lng: center.lng,
+        count: counts.count,
+        busCount: 0, // Not applicable
+        trainCount: 0, // Not applicable
+        northWestLat: northWest.lat,
+        northWestLng: northWest.lng,
+        southEastLat: southEast.lat,
+        southEastLng: southEast.lng,
+      })
+    }
+  }
+
+  const peakCount = points.reduce((peak, point) => Math.max(peak, point.count), 0)
+  const totalPopulation = Array.from(densityCounts.values()).reduce((sum, value) => sum + value.count, 0)
+
+  return {
+    points,
+    peakCount,
+    totalStops: totalPopulation,
+    clusterCount: points.length,
+  }
+}
+
+const activeConnectionsSummaryCache = new Map()
+
+const getActiveConnectionsCacheKey = ({ weekdayIndex, timeMinutes, windowMinutes, timeFilterEnabled }) => `${weekdayIndex}:${timeMinutes}:${windowMinutes}:${timeFilterEnabled ? '1' : '0'}`
+
+const getActiveConnectionsSummary = async ({ weekdayIndex = 1, timeMinutes = 8 * 60, windowMinutes = ACTIVE_CONNECTION_WINDOW_MINUTES, timeFilterEnabled = true, forceRefresh = false } = {}) => {
+  const normalizedWeekday = Math.max(0, Math.min(6, Number(weekdayIndex) || 0))
+  const normalizedTimeMinutes = Math.max(0, Math.floor(Number(timeMinutes) || 0))
+  const normalizedWindowMinutes = Math.max(15, Math.floor(Number(windowMinutes) || ACTIVE_CONNECTION_WINDOW_MINUTES))
+  const normalizedTimeFilterEnabled = Boolean(timeFilterEnabled)
+  const cacheKey = getActiveConnectionsCacheKey({
+    weekdayIndex: normalizedWeekday,
+    timeMinutes: normalizedTimeMinutes,
+    windowMinutes: normalizedWindowMinutes,
+    timeFilterEnabled: normalizedTimeFilterEnabled,
+  })
+  const now = Date.now()
+
+  if (!forceRefresh) {
+    const cachedEntry = activeConnectionsSummaryCache.get(cacheKey)
+    if (cachedEntry && cachedEntry.expiresAt > now) {
+      console.log(`[ActiveConnections] Returning cached summary for ${cacheKey} (ttl=${Math.max(0, cachedEntry.expiresAt - now)}ms)`)
+      return cachedEntry.payload
+    }
+  }
+
+  if (!USE_DB) {
+    const emptyResult = {
+      source: 'active-connections-fallback',
+      updatedAt: new Date().toISOString(),
+      error: 'Active connections require the GTFS database.',
+      weekdayIndex: normalizedWeekday,
+      weekdayLabel: GTFS_WEEKDAY_LABELS[normalizedWeekday],
+      timeMinutes: normalizedTimeMinutes,
+      windowMinutes: normalizedWindowMinutes,
+      summary: {
+        points: [],
+        peakCount: 0,
+        totalStops: 0,
+        clusterCount: 0,
+      },
+    }
+
+    activeConnectionsSummaryCache.set(cacheKey, {
+      payload: emptyResult,
+      expiresAt: now + ACTIVE_CONNECTION_SUMMARY_TTL_MS,
+    })
+
+    return emptyResult
+  }
+
+  const calendarBoundsRows = await dbQuery(`
+    SELECT
+      MIN(start_date) AS min_start_date,
+      MAX(end_date) AS max_end_date
+    FROM calendar
+  `)
+  const calendarBounds = calendarBoundsRows[0] || {}
+  const timeExpr = `((split_part(COALESCE(NULLIF(st.departure_time, ''), NULLIF(st.arrival_time, '')), ':', 1)::int * 60) + split_part(COALESCE(NULLIF(st.departure_time, ''), NULLIF(st.arrival_time, '')), ':', 2)::int)`
+
+  try {
+    const startTime = performance.now()
+    const referenceDate = normalizedTimeFilterEnabled
+      ? getReferenceDateForWeekday(normalizedWeekday, calendarBounds.min_start_date, calendarBounds.max_end_date)
+      : null
+    const referenceDateNumber = referenceDate ? toGtfsDateNumber(referenceDate) : null
+    const windowEndMinutes = normalizedTimeMinutes + normalizedWindowMinutes
+    const weekdayColumn = GTFS_WEEKDAY_COLUMNS[normalizedWeekday] || 'monday'
+    const rows = await dbQuery(normalizedTimeFilterEnabled ? `
+      WITH calendar_active AS (
+        SELECT service_id
+        FROM calendar
+        WHERE start_date <= $1
+          AND end_date >= $1
+          AND ${weekdayColumn} = 1
+      ),
+      calendar_added AS (
+        SELECT service_id
+        FROM calendar_dates
+        WHERE date = $1
+          AND exception_type = 1
+      ),
+      calendar_removed AS (
+        SELECT service_id
+        FROM calendar_dates
+        WHERE date = $1
+          AND exception_type = 2
+      ),
+      active_services AS (
+        SELECT service_id FROM calendar_active
+        UNION
+        SELECT service_id FROM calendar_added
+        EXCEPT
+        SELECT service_id FROM calendar_removed
+      ),
+      stop_counts AS (
+        SELECT
+          s.stop_id,
+          COUNT(*)::int AS connection_count
+        FROM stops s
+        JOIN stop_times st ON st.stop_id = s.stop_id
+        JOIN trips t ON t.trip_id = st.trip_id
+        JOIN active_services a ON a.service_id = t.service_id
+        WHERE s.stop_lat BETWEEN $4 AND $5
+          AND s.stop_lon BETWEEN $6 AND $7
+          AND ${timeExpr} >= $2
+          AND ${timeExpr} < $3
+        GROUP BY s.stop_id
+      )
+      SELECT
+        s.stop_id,
+        s.stop_lat,
+        s.stop_lon,
+        COALESCE(sc.connection_count, 0) AS connection_count
+      FROM stops s
+      LEFT JOIN stop_counts sc ON sc.stop_id = s.stop_id
+      WHERE s.stop_lat BETWEEN $4 AND $5
+        AND s.stop_lon BETWEEN $6 AND $7
+    ` : `
+      SELECT
+        s.stop_id,
+        s.stop_lat,
+        s.stop_lon,
+        COUNT(st.trip_id)::int AS connection_count
+      FROM stops s
+      LEFT JOIN stop_times st ON st.stop_id = s.stop_id
+      LEFT JOIN trips t ON t.trip_id = st.trip_id
+      WHERE s.stop_lat BETWEEN $1 AND $2
+        AND s.stop_lon BETWEEN $3 AND $4
+      GROUP BY s.stop_id, s.stop_lat, s.stop_lon
+    `, normalizedTimeFilterEnabled
+      ? [referenceDateNumber, normalizedTimeMinutes, windowEndMinutes, DACH_BOUNDS.minLat, DACH_BOUNDS.maxLat, DACH_BOUNDS.minLon, DACH_BOUNDS.maxLon]
+      : [DACH_BOUNDS.minLat, DACH_BOUNDS.maxLat, DACH_BOUNDS.minLon, DACH_BOUNDS.maxLon])
+
+    const connectionPoints = rows.map((row) => ({
+      lat: Number(row.stop_lat),
+      lng: Number(row.stop_lon),
+      isTrainStation: false,
+      count: Number(row.connection_count || 0),
+    }))
+
+    const summary = summarizePopulation(connectionPoints)
+    const result = {
+      source: 'active-connections-database',
+      updatedAt: new Date().toISOString(),
+      error: '',
+      weekdayIndex: normalizedWeekday,
+      weekdayLabel: GTFS_WEEKDAY_LABELS[normalizedWeekday],
+      timeMinutes: normalizedTimeMinutes,
+      windowMinutes: normalizedWindowMinutes,
+      timeFilterEnabled: normalizedTimeFilterEnabled,
+      summary,
+    }
+
+    console.log(`[ActiveConnections] Summary ready in ${(performance.now() - startTime).toFixed(0)}ms: totalConnections=${summary.totalStops}, peakCount=${summary.peakCount}, clusterCount=${summary.clusterCount}, weekday=${result.weekdayLabel}, time=${normalizedTimeMinutes}`)
+
+    activeConnectionsSummaryCache.set(cacheKey, {
+      payload: result,
+      expiresAt: now + ACTIVE_CONNECTION_SUMMARY_TTL_MS,
+    })
+
+    return result
+  } catch (error) {
+    console.error('[ActiveConnections] Failed to build summary:', error)
+    const fallback = {
+      source: 'active-connections-error',
+      updatedAt: new Date().toISOString(),
+      error: error instanceof Error ? error.message : 'Failed to load active connections heatmap',
+      weekdayIndex: normalizedWeekday,
+      weekdayLabel: GTFS_WEEKDAY_LABELS[normalizedWeekday],
+      timeMinutes: normalizedTimeMinutes,
+      windowMinutes: normalizedWindowMinutes,
+      timeFilterEnabled: normalizedTimeFilterEnabled,
+      summary: {
+        points: [],
+        peakCount: 0,
+        totalStops: 0,
+        clusterCount: 0,
+      },
+    }
+
+    activeConnectionsSummaryCache.set(cacheKey, {
+      payload: fallback,
+      expiresAt: now + Math.min(ACTIVE_CONNECTION_SUMMARY_TTL_MS, 1000 * 60 * 2),
+    })
+
+    return fallback
+  }
+}
+
 const createBusStopsApiMiddleware = () => async (req, res, next) => {
   if (!req.url?.startsWith('/api/bus-stops')) {
     next()
@@ -2675,8 +3317,13 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
       const maxPoints = Number.isFinite(maxPointsRaw)
         ? Math.max(0, Math.floor(maxPointsRaw))
         : MAX_STOP_POINTS_RESPONSE
+      const weekdayParam = Number.parseInt(url.searchParams.get('weekday') || '1', 10)
+      const timeParam = String(url.searchParams.get('time') || '08:00')
+      const windowParam = Number.parseInt(url.searchParams.get('windowMinutes') || String(ACTIVE_CONNECTION_WINDOW_MINUTES), 10)
+      const timeEnabled = parseBooleanParam(url.searchParams.get('timeEnabled'), true)
+      const timeMinutes = parseGtfsTimeToMinutes(timeParam)
 
-      console.log(`[API] Query params - bounds: [${south}, ${west}, ${north}, ${east}], maxPoints: ${maxPoints}`)
+      console.log(`[API] Query params - bounds: [${south}, ${west}, ${north}, ${east}], maxPoints: ${maxPoints}, weekday: ${weekdayParam}, time: ${timeParam}, timeEnabled: ${timeEnabled}`)
 
       if (
         !Number.isFinite(south)
@@ -2701,6 +3348,10 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
         north,
         east,
         maxPoints,
+        weekdayIndex: Number.isFinite(weekdayParam) ? weekdayParam : 1,
+        timeMinutes: Number.isFinite(timeMinutes) ? timeMinutes : 8 * 60,
+        windowMinutes: Number.isFinite(windowParam) ? windowParam : ACTIVE_CONNECTION_WINDOW_MINUTES,
+        timeFilterEnabled: timeEnabled,
       })
       const indexTime = performance.now() - indexStartTime
       console.log(`[API] getStopPointsInBounds completed in ${indexTime.toFixed(0)}ms, found ${payload.points.length}/${payload.totalInView} points`)
@@ -2769,16 +3420,106 @@ const createBusStopsApiMiddleware = () => async (req, res, next) => {
   res.end(JSON.stringify(payload))
 }
 
+// Population heatmap middleware
+const createPopulationHeatmapMiddleware = () => async (req, res, next) => {
+  if (!req.url?.startsWith('/api/population-heatmap')) {
+    next()
+    return
+  }
+
+  if (req.method !== 'GET') {
+    res.statusCode = 405
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ error: 'Method not allowed' }))
+    return
+  }
+
+  const url = new URL(req.url, 'http://localhost')
+  const forceRefresh = url.searchParams.get('refresh') === '1'
+
+  try {
+    const payload = await getPopulationSummary(forceRefresh)
+
+    console.log(`[API] /api/population-heatmap response source=${payload.source}, totalPopulation=${payload.summary?.totalStops || 0}, peakDensity=${payload.summary?.peakCount || 0}, clusterCount=${payload.summary?.clusterCount || 0}`)
+
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(payload))
+  } catch (error) {
+    console.error('[API] /api/population-heatmap error:', error)
+    res.statusCode = 500
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({
+      error: error instanceof Error ? error.message : 'Failed to load population heatmap',
+    }))
+  }
+}
+
+const createActiveConnectionsHeatmapMiddleware = () => async (req, res, next) => {
+  if (!req.url?.startsWith('/api/active-connections-heatmap')) {
+    next()
+    return
+  }
+
+  if (req.method !== 'GET') {
+    res.statusCode = 405
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ error: 'Method not allowed' }))
+    return
+  }
+
+  const url = new URL(req.url, 'http://localhost')
+  const forceRefresh = url.searchParams.get('refresh') === '1'
+  const weekdayParam = Number.parseInt(url.searchParams.get('weekday') || '1', 10)
+  const timeParam = String(url.searchParams.get('time') || '08:00')
+  const windowParam = Number.parseInt(url.searchParams.get('windowMinutes') || String(ACTIVE_CONNECTION_WINDOW_MINUTES), 10)
+  const timeEnabled = parseBooleanParam(url.searchParams.get('timeEnabled'), true)
+  const timeMinutes = parseGtfsTimeToMinutes(timeParam)
+
+  if (!Number.isFinite(timeMinutes)) {
+    res.statusCode = 400
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({ error: 'Invalid time parameter. Expected HH:MM or HH:MM:SS.' }))
+    return
+  }
+
+  try {
+    const payload = await getActiveConnectionsSummary({
+      weekdayIndex: Number.isFinite(weekdayParam) ? weekdayParam : 1,
+      timeMinutes,
+      windowMinutes: Number.isFinite(windowParam) ? windowParam : ACTIVE_CONNECTION_WINDOW_MINUTES,
+      timeFilterEnabled: timeEnabled,
+      forceRefresh,
+    })
+
+    console.log(`[API] /api/active-connections-heatmap response source=${payload.source}, totalConnections=${payload.summary?.totalStops || 0}, peakCount=${payload.summary?.peakCount || 0}, clusterCount=${payload.summary?.clusterCount || 0}, weekday=${payload.weekdayLabel}, time=${timeParam}`)
+
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(payload))
+  } catch (error) {
+    console.error('[API] /api/active-connections-heatmap error:', error)
+    res.statusCode = 500
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify({
+      error: error instanceof Error ? error.message : 'Failed to load active connections heatmap',
+    }))
+  }
+}
+
 const busStopsApiPlugin = () => ({
   name: 'bus-stops-api',
   configureServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
+    server.middlewares.use(createPopulationHeatmapMiddleware())
+    server.middlewares.use(createActiveConnectionsHeatmapMiddleware())
     // Warm up heavy indices in background to avoid slow first request/route click.
     setTimeout(async () => {
       try {
         await ensureDbIndexes()
+        await initializePopulationData()
       } catch (err) {
-        console.warn('[BusStopsAPI] Failed to ensure DB indexes:', err)
+        console.warn('[BusStopsAPI] Failed to ensure DB indexes or initialize population data:', err)
       }
 
       // Don't preload all metrics - load on-demand per query to avoid OOM
@@ -2797,6 +3538,8 @@ const busStopsApiPlugin = () => ({
   },
   configurePreviewServer(server) {
     server.middlewares.use(createBusStopsApiMiddleware())
+    server.middlewares.use(createPopulationHeatmapMiddleware())
+    server.middlewares.use(createActiveConnectionsHeatmapMiddleware())
     // Don't warm up indices - load on-demand to avoid OOM
     // setTimeout(() => {
     //   ensureStopPointIndex().catch((err) => {
