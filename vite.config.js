@@ -10,15 +10,23 @@ import proj4 from 'proj4'
 
 proj4.defs('EPSG:3035', '+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 +ellps=GRS80 +units=m +no_defs')
 
-// Load cached DACH data on startup
+// When true, never contact Overpass/OSM and always use DB/local GTFS datasets
+// Set to `false` only if you explicitly want to re-enable live OSM queries.
+const FORCE_GTFS_ONLY = true
+
+// Load cached DACH data on startup (skipped when FORCE_GTFS_ONLY)
 let cachedDachStops = []
 const cacheFilePath = path.join(process.cwd(), 'src/data/dachBusStops.json')
-try {
-  const fileContent = fs.readFileSync(cacheFilePath, 'utf-8')
-  cachedDachStops = JSON.parse(fileContent)
-  console.log(`[Cache] Loaded ${cachedDachStops.length} stops from dachBusStops.json`)
-} catch (err) {
-  console.log('[Cache] No cached data available; using local GTFS-only fallback')
+if (!FORCE_GTFS_ONLY) {
+  try {
+    const fileContent = fs.readFileSync(cacheFilePath, 'utf-8')
+    cachedDachStops = JSON.parse(fileContent)
+    console.log(`[Cache] Loaded ${cachedDachStops.length} stops from dachBusStops.json`)
+  } catch (err) {
+    console.log('[Cache] No cached data available; using local GTFS-only fallback')
+  }
+} else {
+  console.log('[Cache] FORCE_GTFS_ONLY enabled - skipping local dachBusStops.json load')
 }
 
 // If DB is configured, ignore local cached file and prefer DB as single source of truth
@@ -167,6 +175,8 @@ const OVERPASS_ENDPOINTS = [
   'https://overpass.private.coffee/api/interpreter',
 ]
 
+// Overpass endpoints (disabled at runtime when FORCE_GTFS_ONLY is enabled)
+
 const GTFS_WEEKDAY_COLUMNS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
 const GTFS_WEEKDAY_LABELS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const ACTIVE_CONNECTION_WINDOW_MINUTES = 60
@@ -235,6 +245,25 @@ const mapFallbackStops = (stops) =>
   }))
 
 const getLocalStops = () => {
+  // When FORCE_GTFS_ONLY is enabled, only DB is allowed as source for stop data.
+  if (FORCE_GTFS_ONLY) {
+    if (!USE_DB) {
+      console.error('[DB] FORCE_GTFS_ONLY is enabled but DB is not configured; returning empty stop list')
+      return []
+    }
+
+    return (async () => {
+      try {
+        console.log('[DB] (FORCE_GTFS_ONLY) Fetching all stops from DB')
+        const rows = await dbQuery('SELECT stop_id as id, stop_lat as lat, stop_lon as lng FROM stops')
+        return rows.map((r) => ({ id: String(r.id), lat: Number(r.lat), lng: Number(r.lng) }))
+      } catch (err) {
+        console.error('[DB] (FORCE_GTFS_ONLY) Failed to fetch stops from DB', err)
+        return []
+      }
+    })()
+  }
+
   // Prefer DB if configured; otherwise prefer cached DACH data, then europeBusStops
   if (USE_DB) {
     return (async () => {
@@ -1640,6 +1669,12 @@ out geom;
 `
 
 const fetchOverpassRailwayPayload = async (query) => {
+  // If the app is forced to use GTFS/DB only, return an empty payload so
+  // callers will fall back to GTFS/DB-derived geometries or no-op.
+  if (FORCE_GTFS_ONLY) {
+    return { elements: [] }
+  }
+
   let lastError = null
 
   for (const endpoint of OVERPASS_ENDPOINTS) {
@@ -2357,19 +2392,173 @@ const buildStopPointIndex = async () => {
   return stopPointIndex
 }
 
-const samplePoints = (points, maxPoints) => {
-  if (points.length <= maxPoints) {
+const STOP_POINT_CLUSTER_BASE_METERS = 120
+const STOP_POINT_CLUSTER_MAX_METERS = 2500
+
+const getStopPointClusterGridSize = (pointCount, maxPoints) => {
+  const safeMaxPoints = Math.max(1, Math.floor(Number(maxPoints) || 0))
+  const ratio = Math.max(1, pointCount / safeMaxPoints)
+  const gridSize = Math.round(STOP_POINT_CLUSTER_BASE_METERS * Math.sqrt(ratio))
+  return Math.max(75, Math.min(STOP_POINT_CLUSTER_MAX_METERS, gridSize))
+}
+
+const clusterStopPoints = (points, maxPoints) => {
+  if (!Array.isArray(points) || points.length <= maxPoints) {
     return points
   }
 
-  const stride = Math.ceil(points.length / maxPoints)
-  const sampled = []
-
-  for (let index = 0; index < points.length; index += stride) {
-    sampled.push(points[index])
+  const projectPoint = (lat, lng) => {
+    const x = EARTH_RADIUS_METERS * (lng * Math.PI / 180)
+    const y = EARTH_RADIUS_METERS * Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI / 360)))
+    return { x, y }
   }
 
-  return sampled
+  let gridSizeMeters = getStopPointClusterGridSize(points.length, maxPoints)
+  let clusteredPoints = points
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const clustersByKey = new Map()
+
+    clusteredPoints.forEach((point) => {
+      const lat = Number(point?.lat)
+      const lng = Number(point?.lng)
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return
+      }
+
+      const projected = projectPoint(lat, lng)
+      const xIndex = Math.floor(projected.x / gridSizeMeters)
+      const yIndex = Math.floor(projected.y / gridSizeMeters)
+      const key = `${xIndex}:${yIndex}`
+
+      if (!clustersByKey.has(key)) {
+        clustersByKey.set(key, {
+          key,
+          count: 0,
+          sumLat: 0,
+          sumLng: 0,
+          sumBusesPerDay: 0,
+          sumRailTripsPerDay: 0,
+          trainCount: 0,
+          bestScore: -1,
+          representativeId: String(point?.id || ''),
+          representativeName: String(point?.name || ''),
+          busRouteEntriesById: new Map(),
+          railRouteEntriesById: new Map(),
+          memberStopIds: new Set(),
+        })
+      }
+
+      const cluster = clustersByKey.get(key)
+      const busesPerDay = Number(point?.busesPerDay || 0)
+      const railTripsPerDay = Number(point?.railTripsPerDay || 0)
+      const combinedScore = busesPerDay + railTripsPerDay
+
+      cluster.count += 1
+      cluster.sumLat += lat
+      cluster.sumLng += lng
+      cluster.sumBusesPerDay += busesPerDay
+      cluster.sumRailTripsPerDay += railTripsPerDay
+
+      if (point?.isTrainStation) {
+        cluster.trainCount += 1
+      }
+
+      if (combinedScore >= cluster.bestScore) {
+        cluster.bestScore = combinedScore
+        cluster.representativeId = String(point?.id || cluster.representativeId || '')
+        cluster.representativeName = String(point?.name || cluster.representativeName || '')
+      }
+
+      ;(Array.isArray(point?.memberStopIds) ? point.memberStopIds : []).forEach((memberStopId) => {
+        const normalizedStopId = String(memberStopId || '').trim()
+        if (normalizedStopId && cluster.memberStopIds.size < 120) {
+          cluster.memberStopIds.add(normalizedStopId)
+        }
+      })
+
+      ;(Array.isArray(point?.busRouteEntries) ? point.busRouteEntries : []).forEach((routeEntry) => {
+        const routeId = String(routeEntry?.id || '').trim()
+        if (routeId && !cluster.busRouteEntriesById.has(routeId) && cluster.busRouteEntriesById.size < 60) {
+          cluster.busRouteEntriesById.set(routeId, {
+            id: routeId,
+            name: String(routeEntry?.name || routeId),
+            color: String(routeEntry?.color || '#2563eb'),
+          })
+        }
+      })
+
+      ;(Array.isArray(point?.railRouteEntries) ? point.railRouteEntries : []).forEach((routeEntry) => {
+        const routeId = String(routeEntry?.id || '').trim()
+        if (routeId && !cluster.railRouteEntriesById.has(routeId) && cluster.railRouteEntriesById.size < 60) {
+          cluster.railRouteEntriesById.set(routeId, {
+            id: routeId,
+            name: String(routeEntry?.name || routeId),
+            color: String(routeEntry?.color || '#dc2626'),
+          })
+        }
+      })
+    })
+
+    clusteredPoints = Array.from(clustersByKey.values()).map((cluster) => {
+      const totalBusesPerDay = Number(cluster.sumBusesPerDay.toFixed(1))
+      const totalRailTripsPerDay = Number(cluster.sumRailTripsPerDay.toFixed(1))
+      const totalTrips = totalBusesPerDay + totalRailTripsPerDay
+      const isTrainStation = totalRailTripsPerDay > (totalBusesPerDay * 1.05) && totalRailTripsPerDay >= 5
+
+      return {
+        id: cluster.count === 1 ? cluster.representativeId : `cluster-${cluster.key}`,
+        lat: cluster.sumLat / cluster.count,
+        lng: cluster.sumLng / cluster.count,
+        name: cluster.representativeName,
+        busesPerDay: totalBusesPerDay,
+        railTripsPerDay: totalRailTripsPerDay,
+        isTrainStation,
+        groupCount: cluster.count,
+        trainCount: cluster.trainCount,
+        stationStopCount: cluster.count,
+        memberStopIds: Array.from(cluster.memberStopIds).slice(0, 60),
+        busRouteEntries: Array.from(cluster.busRouteEntriesById.values())
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20),
+        railRouteEntries: Array.from(cluster.railRouteEntriesById.values())
+          .sort((a, b) => a.name.localeCompare(b.name))
+          .slice(0, 20),
+        combinedTrips: totalTrips,
+      }
+    })
+
+    if (clusteredPoints.length <= maxPoints || gridSizeMeters >= STOP_POINT_CLUSTER_MAX_METERS) {
+      break
+    }
+
+    gridSizeMeters = Math.min(STOP_POINT_CLUSTER_MAX_METERS, Math.round(gridSizeMeters * 1.45))
+  }
+
+  if (clusteredPoints.length > maxPoints) {
+    return clusteredPoints
+      .sort((left, right) => {
+        const rightScore = Number(right?.combinedTrips || 0)
+        const leftScore = Number(left?.combinedTrips || 0)
+
+        if (rightScore !== leftScore) {
+          return rightScore - leftScore
+        }
+
+        const rightCount = Number(right?.groupCount || 0)
+        const leftCount = Number(left?.groupCount || 0)
+
+        if (rightCount !== leftCount) {
+          return rightCount - leftCount
+        }
+
+        return String(left?.id || '').localeCompare(String(right?.id || ''))
+      })
+      .slice(0, maxPoints)
+  }
+
+  return clusteredPoints
 }
 
 const getStopPointsInBounds = async ({
@@ -2434,184 +2623,141 @@ const getStopPointsInBounds = async ({
         return { points: [], totalInView: 0, sampledCount: 0 }
       }
 
-      const stopIds = stopsRows.map(r => String(r.stop_id))
+      const { stopMetaById, stopMetricsById, routeMetaById } = await loadGtfsStopMetrics()
 
-      // STEP 2: Get route info for these stops with trip frequency
-      const routesByStopRows = await dbQuery(timeFilterEnabled ? `
-        WITH calendar_active AS (
-          SELECT service_id
-          FROM calendar
-          WHERE start_date <= $2
-            AND end_date >= $2
-            AND ${GTFS_WEEKDAY_COLUMNS[normalizedWeekday] || 'monday'} = 1
-        ),
-        calendar_added AS (
-          SELECT service_id
-          FROM calendar_dates
-          WHERE date = $2
-            AND exception_type = 1
-        ),
-        calendar_removed AS (
-          SELECT service_id
-          FROM calendar_dates
-          WHERE date = $2
-            AND exception_type = 2
-        ),
-        active_services AS (
-          SELECT service_id FROM calendar_active
-          UNION
-          SELECT service_id FROM calendar_added
-          EXCEPT
-          SELECT service_id FROM calendar_removed
-        )
-        SELECT
-          st.stop_id,
-          t.route_id,
-          r.route_type,
-          r.route_short_name,
-          r.route_long_name,
-          r.route_color,
-          COUNT(DISTINCT t.trip_id) as trip_count
-        FROM stop_times st
-        JOIN trips t ON st.trip_id = t.trip_id
-        JOIN routes r ON t.route_id = r.route_id
-        JOIN active_services a ON a.service_id = t.service_id
-        WHERE st.stop_id = ANY($1)
-          AND ${timeExpr} >= $3
-          AND ${timeExpr} < $4
-        GROUP BY st.stop_id, t.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
-      ` : `
-        SELECT
-          st.stop_id,
-          t.route_id,
-          r.route_type,
-          r.route_short_name,
-          r.route_long_name,
-          r.route_color,
-          COUNT(DISTINCT t.trip_id) as trip_count
-        FROM stop_times st
-        JOIN trips t ON st.trip_id = t.trip_id
-        JOIN routes r ON t.route_id = r.route_id
-        WHERE st.stop_id = ANY($1)
-        GROUP BY st.stop_id, t.route_id, r.route_type, r.route_short_name, r.route_long_name, r.route_color
-      `, timeFilterEnabled
-        ? [stopIds, referenceDateNumber, normalizedTimeMinutes, normalizedTimeMinutes + normalizedWindowMinutes]
-        : [stopIds])
-      console.log(`[DB] getStopPointsInBounds route rows: ${routesByStopRows.length}`)
+      const parentStationMemberCounts = new Map()
 
-      // Build lookup: stop_id -> routes with metadata and trip counts
-      const stopRoutesMap = new Map()
-      const routeMetaMap = new Map()
-      const routeTripCountMap = new Map()
+      stopsRows.forEach((row, index) => {
+        const normalizedId = String(row.stop_id || `stop-${index}`)
+        const meta = stopMetaById.get(normalizedId)
+        const parentStationId = String(meta?.parentStationId || '').trim()
 
-      for (const row of routesByStopRows) {
-        const stopId = String(row.stop_id)
-        const routeId = String(row.route_id)
-        const routeType = parseGtfsNumber(row.route_type, 3)
-        const tripCount = Number(row.trip_count || 1)
-
-        // Store route metadata
-        if (!routeMetaMap.has(routeId)) {
-          routeMetaMap.set(routeId, {
-            id: routeId,
-            routeType,
-            shortName: String(row.route_short_name || '').trim(),
-            longName: String(row.route_long_name || '').trim(),
-            color: getDeterministicRouteColor(routeId, row.route_color || ''),
-            displayName: '',
-          })
-        }
-
-        // Store trip count for this route
-        const tripKey = `${stopId}:${routeId}`
-        routeTripCountMap.set(tripKey, tripCount)
-
-        // Track routes per stop
-        if (!stopRoutesMap.has(stopId)) {
-          stopRoutesMap.set(stopId, { busRouteIds: new Set(), railRouteIds: new Set() })
-        }
-        const routeSet = stopRoutesMap.get(stopId)
-        if (isBusRouteType(routeType)) {
-          routeSet.busRouteIds.add(routeId)
-        }
-        if (isRailRouteType(routeType)) {
-          routeSet.railRouteIds.add(routeId)
-        }
-      }
-
-      // Set display names for routes
-      for (const meta of routeMetaMap.values()) {
-        meta.displayName = toRouteDisplayName(meta)
-      }
-
-      // STEP 3: Build final stop objects with accurate trip counts
-      const candidates = stopsRows.map((r) => {
-        const stopId = String(r.stop_id)
-        const routes = stopRoutesMap.get(stopId) || { busRouteIds: new Set(), railRouteIds: new Set() }
-        
-        // Calculate trip frequency from the currently active timetable slice.
-        let busTripCount = 0
-        for (const routeId of routes.busRouteIds) {
-          const tripKey = `${stopId}:${routeId}`
-          busTripCount += routeTripCountMap.get(tripKey) || 1
-        }
-        let railTripCount = 0
-        for (const routeId of routes.railRouteIds) {
-          const tripKey = `${stopId}:${routeId}`
-          railTripCount += routeTripCountMap.get(tripKey) || 1
-        }
-
-        const busesPerDay = Number(busTripCount.toFixed(1))
-        const railTripsPerDay = Number(railTripCount.toFixed(1))
-        const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
-
-        const busRouteEntries = Array.from(routes.busRouteIds)
-          .map((routeId) => {
-            const routeMeta = routeMetaMap.get(routeId)
-            return {
-              id: routeId,
-              name: routeMeta?.displayName || routeId,
-              color: routeMeta?.color || getDeterministicRouteColor(routeId),
-            }
-          })
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .slice(0, 20)
-
-        const railRouteEntries = Array.from(routes.railRouteIds)
-          .map((routeId) => {
-            const routeMeta = routeMetaMap.get(routeId)
-            return {
-              id: routeId,
-              name: routeMeta?.displayName || routeId,
-              color: routeMeta?.color || getDeterministicRouteColor(routeId),
-            }
-          })
-          .sort((a, b) => a.name.localeCompare(b.name))
-          .slice(0, 20)
-
-        return {
-          id: stopId,
-          lat: Number(r.stop_lat),
-          lng: Number(r.stop_lon),
-          name: String(r.stop_name || '').trim(),
-          busesPerDay,
-          railTripsPerDay,
-          isTrainStation,
-          busRouteEntries,
-          railRouteEntries,
+        if (parentStationId) {
+          parentStationMemberCounts.set(parentStationId, (parentStationMemberCounts.get(parentStationId) || 0) + 1)
         }
       })
 
-      const inBounds = candidates.filter((point) => (
+      const stationHubs = new Map()
+
+      stopsRows.forEach((row, index) => {
+        const normalizedId = String(row.stop_id || `stop-${index}`)
+        const lat = Number(row.stop_lat)
+        const lng = Number(row.stop_lon)
+
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+          return
+        }
+
+        const meta = stopMetaById.get(normalizedId)
+        const metrics = stopMetricsById.get(normalizedId) || {
+          busTripsPerDay: 0,
+          railTripsPerDay: 0,
+          busRouteIds: new Set(),
+          railRouteIds: new Set(),
+        }
+        const parentStationId = String(meta?.parentStationId || '').trim()
+        const locationType = parseGtfsNumber(meta?.locationType, 0)
+        const parentMemberCount = parentStationId ? (parentStationMemberCounts.get(parentStationId) || 0) : 0
+        const ownParentMemberCount = parentStationMemberCounts.get(normalizedId) || 0
+
+        let hubKey = `stop:${normalizedId}`
+        if (parentStationId && parentMemberCount >= CENTRAL_STATION_MIN_MEMBERS) {
+          hubKey = `parent:${parentStationId}`
+        } else if (locationType === 1 && ownParentMemberCount >= CENTRAL_STATION_MIN_MEMBERS) {
+          hubKey = `parent:${normalizedId}`
+        }
+
+        if (!stationHubs.has(hubKey)) {
+          const hubStopMeta = hubKey.startsWith('parent:') ? stopMetaById.get(parentStationId) : meta
+          stationHubs.set(hubKey, {
+            id: hubKey,
+            name: hubStopMeta?.name || String(row.stop_name || '').trim() || `Stop ${normalizedId}`,
+            sumLat: 0,
+            sumLng: 0,
+            members: 0,
+            sumBusTripsPerDay: 0,
+            sumRailTripsPerDay: 0,
+            busRouteIds: new Set(),
+            railRouteIds: new Set(),
+            memberStopIds: new Set(),
+          })
+        }
+
+        const hub = stationHubs.get(hubKey)
+        hub.sumLat += lat
+        hub.sumLng += lng
+        hub.members += 1
+        hub.memberStopIds.add(normalizedId)
+        hub.sumBusTripsPerDay += Number(metrics.busTripsPerDay || 0)
+        hub.sumRailTripsPerDay += Number(metrics.railTripsPerDay || 0)
+
+        ;(metrics.busRouteIds || []).forEach((routeId) => {
+          if (hub.busRouteIds.size < 120) {
+            hub.busRouteIds.add(routeId)
+          }
+        })
+
+        ;(metrics.railRouteIds || []).forEach((routeId) => {
+          if (hub.railRouteIds.size < 120) {
+            hub.railRouteIds.add(routeId)
+          }
+        })
+      })
+
+      const normalizedStops = Array.from(stationHubs.values())
+        .map((hub) => {
+          const busesPerDay = Number(hub.sumBusTripsPerDay.toFixed(1))
+          const railTripsPerDay = Number(hub.sumRailTripsPerDay.toFixed(1))
+          const isTrainStation = railTripsPerDay > (busesPerDay * 1.05) && railTripsPerDay >= 5
+          const busRouteEntries = Array.from(hub.busRouteIds)
+            .map((routeId) => {
+              const routeMeta = routeMetaById.get(routeId)
+              return {
+                id: routeId,
+                name: routeMeta?.displayName || routeId,
+                color: routeMeta?.color || getDeterministicRouteColor(routeId),
+              }
+            })
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .slice(0, 20)
+          const railRouteEntries = Array.from(hub.railRouteIds)
+            .map((routeId) => {
+              const routeMeta = routeMetaById.get(routeId)
+              return {
+                id: routeId,
+                name: routeMeta?.displayName || routeId,
+                color: routeMeta?.color || getDeterministicRouteColor(routeId),
+              }
+            })
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .slice(0, 20)
+
+          return {
+            id: hub.id,
+            lat: hub.sumLat / Math.max(1, hub.members),
+            lng: hub.sumLng / Math.max(1, hub.members),
+            name: hub.name,
+            busesPerDay,
+            railTripsPerDay,
+            isTrainStation,
+            stationStopCount: hub.members,
+            busRouteEntries,
+            railRouteEntries,
+            memberStopIds: Array.from(hub.memberStopIds),
+          }
+        })
+        .filter((stop) => stop.busesPerDay > 0 || stop.railTripsPerDay > 0)
+
+      const inBounds = normalizedStops.filter((point) => (
         point.lat >= south
         && point.lat <= north
         && point.lng >= west
         && point.lng <= east
       ))
 
-      const sampled = maxPoints <= 0 ? inBounds : samplePoints(inBounds, maxPoints)
+      const sampled = maxPoints <= 0 ? inBounds : clusterStopPoints(inBounds, maxPoints)
 
-      console.log(`[DB] getStopPointsInBounds finished in ${(performance.now() - startTime).toFixed(0)}ms: inBounds=${inBounds.length}, sampled=${sampled.length}, routes=${routeMetaMap.size}`)
+      console.log(`[DB] getStopPointsInBounds finished in ${(performance.now() - startTime).toFixed(0)}ms: inBounds=${inBounds.length}, sampled=${sampled.length}, hubs=${stationHubs.size}`)
 
       return {
         points: sampled,
@@ -2746,6 +2892,12 @@ const summarizeStops = (stops) => {
 }
 
 const fetchOverpassTilePayload = async (query) => {
+  // When Overpass is explicitly disabled, return an empty payload so callers
+  // will use local GTFS/DB fallbacks instead of contacting OSM.
+  if (FORCE_GTFS_ONLY) {
+    return { elements: [] }
+  }
+
   let lastError = null
 
   for (const endpoint of OVERPASS_ENDPOINTS) {
@@ -2819,8 +2971,17 @@ const fetchOverpassStopsTiled = async () => {
     }
   })
 
+  // If Overpass was disabled or all tiles failed, fall back to the local GTFS/DB
+  // dataset rather than throwing an error. This enforces the requirement that
+  // OPnv data come from the DB/local dataset only.
   if (dedup.size === 0) {
-    throw new Error(`Overpass failed for all ${tiles.length} tiles.`)
+    const localStops = await getLocalStops()
+    const fallback = mapFallbackStops(localStops)
+    return {
+      stops: fallback,
+      failedTileCount: tiles.length,
+      tileCount: tiles.length,
+    }
   }
 
   return {
@@ -2914,7 +3075,24 @@ const getBusStopSummary = async (forceRefresh = false) => {
     }
   }
 
-  // Fallback to local cache if DB fails
+  // Fallback behavior if DB fails
+  if (FORCE_GTFS_ONLY) {
+    // When FORCE_GTFS_ONLY is enabled we must not use local cached files.
+    const emptySummary = { points: [], peakCount: 0, totalStops: 0, clusterCount: 0 }
+    const errorResult = {
+      source: 'database-required',
+      updatedAt: new Date().toISOString(),
+      error: 'Database required when FORCE_GTFS_ONLY is enabled',
+      summary: emptySummary,
+    }
+
+    console.error('[DB] FORCE_GTFS_ONLY enabled and DB not available; returning empty heatmap summary')
+    summaryCache.payload = errorResult
+    summaryCache.expiresAt = Date.now() + CACHE_TTL_MS
+    return errorResult
+  }
+
+  // Fallback to local cache if DB fails (legacy behavior)
   const sourceStops = cachedDachStops && cachedDachStops.length > 0 ? cachedDachStops : europeBusStops
   const summary = summarizeStops(sourceStops)
   const localResult = {

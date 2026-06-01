@@ -25,6 +25,11 @@ const ACTIVE_CONNECTION_WINDOW_MINUTES = 60;
 const STOP_DOTS_MIN_ZOOM = 9;
 const STOP_DOTS_FADE_START_ZOOM = 8;
 const STOP_DOTS_FADE_FULL_ZOOM = 10;
+const STOP_DOT_FETCH_PADDING_BY_ZOOM = {
+  low: 0.18,
+  medium: 0.12,
+  high: 0.08,
+};
 const BUS_HEATMAP_CACHE_KEY = 'bus-stop-heatmap-summary:v2';
 const WEEKDAY_OPTIONS = [
   { value: 0, label: 'Sonntag' },
@@ -84,6 +89,18 @@ const getStopDotGroupScale = (zoom) => {
   }
 
   return 1;
+};
+
+const getStopDotFetchPadding = (zoom) => {
+  if (zoom >= 11) {
+    return STOP_DOT_FETCH_PADDING_BY_ZOOM.high;
+  }
+
+  if (zoom >= 9) {
+    return STOP_DOT_FETCH_PADDING_BY_ZOOM.medium;
+  }
+
+  return STOP_DOT_FETCH_PADDING_BY_ZOOM.low;
 };
 
 const getHeatmapGroupScale = (zoom) => {
@@ -1386,18 +1403,36 @@ const App = () => {
     }
 
     const bounds = map.getBounds();
+    const zoomBucket = Math.round(zoom);
+    const expandedBounds = bounds.pad(getStopDotFetchPadding(zoom));
     const cacheKey = [
       'viewport',
-      zoom.toFixed(1),
-      bounds.getSouth().toFixed(2),
-      bounds.getWest().toFixed(2),
-      bounds.getNorth().toFixed(2),
-      bounds.getEast().toFixed(2),
+      zoomBucket,
+      expandedBounds.getSouth().toFixed(2),
+      expandedBounds.getWest().toFixed(2),
+      expandedBounds.getNorth().toFixed(2),
+      expandedBounds.getEast().toFixed(2),
     ].join(':');
-    const cachedEntry = !forceRefresh ? stopDotsCacheRef.current.get(cacheKey) : null;
+
+    let cachedEntry = null;
+    if (!forceRefresh) {
+      for (const [cachedKey, entry] of stopDotsCacheRef.current.entries()) {
+        if (
+          entry?.zoomBucket === zoomBucket
+          && entry?.bounds
+          && entry.bounds.south <= bounds.getSouth()
+          && entry.bounds.west <= bounds.getWest()
+          && entry.bounds.north >= bounds.getNorth()
+          && entry.bounds.east >= bounds.getEast()
+        ) {
+          cachedEntry = entry;
+          console.info('[App] Using cached stop-dot dataset', { cacheKey: cachedKey, points: entry.points?.length || 0 });
+          break;
+        }
+      }
+    }
 
     if (cachedEntry?.points?.length) {
-      console.info('[App] Using cached stop-dot dataset', { cacheKey, points: cachedEntry.points.length });
       setAllStopDots(cachedEntry.points);
       setMaxBusesPerDay(cachedEntry.maxBusesPerDay);
       allStopDotsLoadedRef.current = true;
@@ -1410,12 +1445,15 @@ const App = () => {
       const startTime = performance.now();
       console.log('[App] Fetching stop dots from API...');
       const maxPoints = getStopDotDisplayLimit(zoom);
+      const requestedMaxPoints = Number.isFinite(maxPoints)
+        ? Math.max(800, Math.min(20000, Math.round(maxPoints * 2)))
+        : 20000;
       const result = await fetchBusStopDots({
-        south: bounds.getSouth(),
-        west: bounds.getWest(),
-        north: bounds.getNorth(),
-        east: bounds.getEast(),
-        maxPoints: Math.max(400, Math.min(2400, maxPoints * 2)),
+        south: expandedBounds.getSouth(),
+        west: expandedBounds.getWest(),
+        north: expandedBounds.getNorth(),
+        east: expandedBounds.getEast(),
+        maxPoints: requestedMaxPoints,
         timeEnabled: false,
         forceRefresh,
       });
@@ -1435,9 +1473,25 @@ const App = () => {
       setMaxBusesPerDay(Math.max(1, maxBuses));
       allStopDotsLoadedRef.current = true;
       stopDotsCacheRef.current.set(cacheKey, {
+        zoomBucket,
+        bounds: {
+          south: expandedBounds.getSouth(),
+          west: expandedBounds.getWest(),
+          north: expandedBounds.getNorth(),
+          east: expandedBounds.getEast(),
+        },
         points: result.points || [],
         maxBusesPerDay: Math.max(1, maxBuses),
       });
+
+      while (stopDotsCacheRef.current.size > 8) {
+        const oldestKey = stopDotsCacheRef.current.keys().next().value;
+        if (!oldestKey) {
+          break;
+        }
+
+        stopDotsCacheRef.current.delete(oldestKey);
+      }
       console.log('[App] Stop dots loaded successfully', {
         loadedPoints: result.points?.length || 0,
         maxBusesPerDay: Math.max(1, maxBuses),
@@ -1456,7 +1510,7 @@ const App = () => {
     }
   }, []);
 
-  const refreshTimeDependentData = useCallback(async ({ showLoading = false } = {}) => {
+  const refreshTimeDependentData = useCallback(async () => {
     setTimeDataLoading(true);
     try {
       await updateActiveConnectionsHeatmap({
